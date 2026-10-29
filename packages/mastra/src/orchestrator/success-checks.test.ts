@@ -552,6 +552,93 @@ describe("runSuccessChecks", () => {
     }
   });
 
+  it("verify mode rebuilds before tests for post-merge root confirmation", async () => {
+    // Build output (dist) is gitignored: a merge never carries it, so the root
+    // tree can hold a stale artifacts dist whose exports lag the merged source.
+    // The confirmatory root verify rebuilds first so tests importing sibling
+    // workspace packages resolve the merged exports.
+    const root = mkdtempSync(join(tmpdir(), "slop-root-rebuild-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
+      writeFileSync(join(root, "node_modules", ".keep"), "");
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc(),
+        root,
+        {
+          mode: "verify",
+          rebuildBeforeTest: true,
+          confirmatory: true,
+          skipPhaseDocValidation: true,
+          runner: async (command) => {
+            calls.push(command);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, true, result.output);
+      const buildIdx = calls.indexOf("echo build-ok");
+      const testIdx = calls.indexOf("echo tests-ok");
+      assert.ok(buildIdx >= 0, `expected a build before tests, got: ${calls.join(" | ")}`);
+      assert.ok(
+        testIdx > buildIdx,
+        `build must precede testCommand: ${calls.join(" | ")}`,
+      );
+      assert.ok(result.steps.some((s) => s.name === "build"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("verify mode stops at a failing rebuild without running the test command", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-root-rebuild-fail-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
+      writeFileSync(join(root, "node_modules", ".keep"), "");
+      writeConfig(root, {
+        buildCommand: "echo build-broken",
+        testCommand: "echo tests-ok",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc(),
+        root,
+        {
+          mode: "verify",
+          rebuildBeforeTest: true,
+          confirmatory: true,
+          skipPhaseDocValidation: true,
+          runner: async (command) => {
+            calls.push(command);
+            if (command === "echo build-broken") {
+              return { output: "boom\n", exitCode: 2 };
+            }
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, false);
+      assert.equal(result.firstFailure?.name, "build");
+      assert.match(result.firstFailure?.output ?? "", /boom/);
+      assert.ok(
+        !calls.includes("echo tests-ok"),
+        `testCommand must not run after a failed rebuild: ${calls.join(" | ")}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("verify mode skips build but still runs tests", async () => {
     const root = mkdtempSync(join(tmpdir(), "slop-verify-"));
     try {
