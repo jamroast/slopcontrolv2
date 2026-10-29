@@ -11,6 +11,8 @@ import { join } from "node:path";
 import { describe, it, after } from "node:test";
 import {
   acceptPlanLoop,
+  applyPlanAcceptanceTicks,
+  assertPlanLoopVersionAcceptable,
   bindAcceptedPlanLoopToPhase,
   createPlanLoopMeta,
   defaultPlanScope,
@@ -18,14 +20,17 @@ import {
   failurePlanDocument,
   formatPlanWroteReply,
   formatPlanLoopReviseBlock,
+  invalidatePlanLoopVersion,
   isPlanLoopFailureOrScaffoldDocument,
   PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR,
   planDocumentSuspiciousShrink,
   scaffoldPlanDocument,
+  readPlanLoopAcceptance,
   seedPlanLoopAcceptance,
   selectPlanLoopRead,
   summarizePlanLoopProgress,
   validatePlanDocument,
+  writePlanLoopAcceptance,
   writePlanLoopMeta,
   writePlanLoopVersion,
 } from "./plan-loop.js";
@@ -381,6 +386,118 @@ describe("plan-loop", () => {
           phaseId: "01-theme",
         }),
       /plan_loop_retry/,
+    );
+  });
+
+  it('assertPlanLoopVersionAcceptable throws on a version whose meta has status: "invalid"', () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-plan-invalid-version-"));
+    roots.push(root);
+    const meta = createPlanLoopMeta({
+      projectId: "p1",
+      brief: "Fix composer submit",
+    });
+    writePlanLoopMeta(root, meta);
+    writePlanLoopVersion({
+      projectRoot: root,
+      loopId: meta.id,
+      version: 1,
+      plan: GOOD_PLAN,
+      notes: "ok",
+      request: meta.brief,
+    });
+    invalidatePlanLoopVersion({
+      projectRoot: root,
+      loopId: meta.id,
+      version: 1,
+      reason: "operator discarded the version",
+    });
+
+    assert.throws(
+      () => assertPlanLoopVersionAcceptable(root, meta.id, 1),
+      (err: unknown) =>
+        err instanceof Error &&
+        /invalid/i.test(err.message) &&
+        /plan_loop_retry/.test(err.message),
+    );
+
+    // Accept refuses the discarded version too (store-side choke point).
+    assert.throws(
+      () =>
+        acceptPlanLoop(root, meta.id, 1, {
+          acceptedFeatureIds: ["goal"],
+        }),
+      /invalid/i,
+    );
+  });
+
+  it("a malformed features[] entry (missing/empty id) is rejected before writePlanLoopAcceptance", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-plan-malformed-features-"));
+    roots.push(root);
+    const meta = createPlanLoopMeta({
+      projectId: "p1",
+      brief: "Fix composer submit",
+    });
+    writePlanLoopMeta(root, meta);
+    writePlanLoopVersion({
+      projectRoot: root,
+      loopId: meta.id,
+      version: 1,
+      plan: GOOD_PLAN,
+      notes: "ok",
+      request: meta.brief,
+    });
+    const acceptancePath = join(
+      root,
+      ".slopcontrol",
+      "plan-loops",
+      meta.id,
+      "ACCEPTANCE.json",
+    );
+
+    // Missing id is rejected at the tick-shaping boundary.
+    assert.throws(
+      () =>
+        applyPlanAcceptanceTicks({
+          features: [],
+          nextFeatures: [
+            { label: "No id", accepted: true } as unknown as {
+              id: string;
+              label: string;
+              accepted: boolean;
+            },
+          ],
+        }),
+      /Invalid acceptance features/,
+    );
+
+    // An empty id never reaches ACCEPTANCE.json.
+    assert.equal(existsSync(acceptancePath), false);
+    assert.throws(
+      () =>
+        writePlanLoopAcceptance(root, meta.id, {
+          version: 1,
+          features: [{ id: "   ", label: "Blank id", accepted: true }],
+        }),
+      /Invalid acceptance features/,
+    );
+    assert.equal(existsSync(acceptancePath), false);
+
+    // acceptPlanLoop refuses malformed input before persisting it as a tick.
+    assert.throws(
+      () =>
+        acceptPlanLoop(root, meta.id, 1, {
+          features: [
+            { id: "", label: "Blank id", accepted: true },
+          ],
+        }),
+      /Invalid acceptance features/,
+    );
+    const persisted = readPlanLoopAcceptance(root, meta.id);
+    assert.ok(
+      (persisted?.features ?? []).every(
+        (feature) => typeof feature.id === "string" && feature.id.trim(),
+      ),
+      JSON.stringify(persisted),
     );
   });
 
