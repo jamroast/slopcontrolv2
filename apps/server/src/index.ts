@@ -159,6 +159,7 @@ import {
   invalidatePlanLoopVersion,
   resolvePlanLoopTip,
   readPlanLoopPack,
+  resolveTerminalPhaseStatus,
   summarizePlanConceptualModel,
   summarizePlanLoopProgress,
   phaseDescriptionFromPlanPack,
@@ -888,14 +889,11 @@ async function executeRetryVerify(
       store.updatePhase(latestPhase);
     }
     touchRunStage(run.id, result.stage);
-    updatePhaseStatus(
-      phase.id,
-      result.stage === "blocked"
-        ? "blocked"
-        : result.stage === "interrupted"
-          ? "interrupted"
-          : "developing",
-    );
+    // Single shared mapping with the orchestrator status.json writer
+    // (resolveTerminalPhaseStatus). A green retryVerify reports "interrupted"
+    // on purpose: it does not merge/complete the phase — retry_development is
+    // still required to merge and stamp "complete".
+    updatePhaseStatus(phase.id, resolveTerminalPhaseStatus(result.stage));
     const steps = readVerifyStepsReport(project.rootPath, run.id);
     return {
       status: 200,
@@ -1029,16 +1027,7 @@ async function executeRetryRootVerify(
       store.updatePhase(latestPhase);
     }
     touchRunStage(run.id, result.stage);
-    updatePhaseStatus(
-      phase.id,
-      result.stage === "complete"
-        ? "complete"
-        : result.stage === "blocked"
-          ? "blocked"
-          : result.stage === "interrupted"
-            ? "interrupted"
-            : "developing",
-    );
+    updatePhaseStatus(phase.id, resolveTerminalPhaseStatus(result.stage));
     const steps = readVerifyStepsReport(project.rootPath, run.id);
     return {
       status: 200,

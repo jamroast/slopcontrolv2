@@ -836,6 +836,67 @@ export function ensureGitInitialized(projectRoot: string): void {
 }
 
 /**
+ * (a)/(b) Idempotent handling of an existing phase-worktree path.
+ *
+ * - A valid worktree already on `branch` is reused untouched: no reset, so
+ *   committed phase work survives recreation.
+ * - A valid worktree on another branch (or detached) is moved onto `branch`
+ *   with a plain `checkout` — the branch is created only when it does not
+ *   exist, and an existing branch is never reset. Git refuses the checkout
+ *   when it would clobber dirty work; that refusal is surfaced verbatim.
+ * - A path that exists but is not a usable git worktree (missing `.git`, not a
+ *   git checkout, unreadable) is refused: throw naming the path and branch and
+ *   leave every file exactly where it is.
+ */
+function reuseOrRefuseExistingPhaseWorktree(
+  worktreePath: string,
+  branch: string,
+): void {
+  const invalid = (detail: string): Error =>
+    new Error(
+      `Refusing to reuse ${worktreePath}: the path already exists but is not a usable git worktree on ${branch} (${detail}). ` +
+        `Nothing was deleted or reset — inspect the directory and either repair it ` +
+        `(git worktree add/remove) or move it aside, then retry.`,
+    );
+
+  if (!existsSync(join(worktreePath, ".git"))) {
+    throw invalid("no .git worktree pointer");
+  }
+
+  const head = runGitAllowFail(worktreePath, [
+    "rev-parse",
+    "--abbrev-ref",
+    "HEAD",
+  ]);
+  if (!head.ok) {
+    throw invalid(head.stderr || "git rev-parse failed");
+  }
+  if (head.stdout === branch) return;
+
+  const branchExists = runGitAllowFail(worktreePath, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}`,
+  ]).ok;
+  const checkoutArgs = branchExists
+    ? ["checkout", branch]
+    : ["checkout", "-b", branch];
+  const checkedOut = runGitAllowFail(worktreePath, checkoutArgs);
+  if (!checkedOut.ok) {
+    throw invalid(
+      [
+        `currently on ${head.stdout}`,
+        `\`git ${checkoutArgs.join(" ")}\` failed`,
+        checkedOut.stderr,
+      ]
+        .filter(Boolean)
+        .join("; "),
+    );
+  }
+}
+
+/**
  * Create (or reuse) a checked-out git worktree for a phase under
  * ~/.slopcontrol/worktrees/<projectId>/<phaseId> on branch slop/<phaseId>.
  */
@@ -888,32 +949,37 @@ export function ensurePhaseWorktree(opts: {
     };
   };
 
-  if (existsSync(join(worktreePath, ".git")) || existsSync(worktreePath)) {
-    try {
-      const head = runGit(worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
-      if (head !== branch) {
-        runGit(worktreePath, ["checkout", "-B", branch]);
-      }
-      return finish();
-    } catch {
-      // fall through to recreate
-    }
+  if (existsSync(worktreePath)) {
+    // Existing path: reuse a valid worktree without resetting the branch, or
+    // refuse/preserve a path that is not a usable worktree. Never fall through
+    // to `worktree add` here — that is what silently discarded phase work.
+    reuseOrRefuseExistingPhaseWorktree(worktreePath, branch);
+    return finish();
   }
 
+  // Path is absent: clean `worktree add` (never `-B`). Create the branch only
+  // when it does not exist; otherwise check out the existing branch so
+  // committed phase work is preserved across worktree recreation.
   mkdirSync(join(worktreePath, ".."), { recursive: true });
-  const startPoint = runGit(opts.projectRoot, ["rev-parse", "HEAD"]);
-
-  runGit(opts.projectRoot, [
-    "worktree",
-    "add",
-    "-B",
-    branch,
-    worktreePath,
-    startPoint,
-  ]);
-
-  // Guarantee a named branch checkout (not detached)
-  runGit(worktreePath, ["checkout", "-B", branch]);
+  const branchExists = runGitAllowFail(opts.projectRoot, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    `refs/heads/${branch}`,
+  ]).ok;
+  if (branchExists) {
+    runGit(opts.projectRoot, ["worktree", "add", worktreePath, branch]);
+  } else {
+    const startPoint = runGit(opts.projectRoot, ["rev-parse", "HEAD"]);
+    runGit(opts.projectRoot, [
+      "worktree",
+      "add",
+      "-b",
+      branch,
+      worktreePath,
+      startPoint,
+    ]);
+  }
 
   return finish();
 }

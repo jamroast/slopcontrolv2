@@ -1436,4 +1436,157 @@ None.
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("ensurePhaseWorktree reuses a valid worktree without resetting committed phase work", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-reuse-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-reuse-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+
+      const projectId = "proj-reuse";
+      const phaseId = "05-no-reset";
+      const branch = `slop/${phaseId}`;
+      const first = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+      });
+
+      // Committed phase work that must survive a re-ensure (a `-B` reset would
+      // move the branch back to projectHEAD and lose it).
+      writeFileSync(join(first.path, "phase-work.txt"), "kept\n");
+      git(first.path, ["add", "-A"]);
+      git(first.path, ["commit", "-m", "feat: phase work"]);
+      const committedTip = git(first.path, ["rev-parse", "HEAD"]);
+      assert.notEqual(committedTip, git(root, ["rev-parse", "HEAD"]));
+
+      const second = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+      });
+      assert.equal(second.path, first.path);
+      assert.equal(second.branch, branch);
+      assert.equal(git(second.path, ["rev-parse", "--abbrev-ref", "HEAD"]), branch);
+      assert.equal(
+        git(second.path, ["rev-parse", "HEAD"]),
+        committedTip,
+        "re-ensure must not reset slop/<phaseId> to project HEAD",
+      );
+      assert.equal(
+        git(root, ["rev-parse", branch]),
+        committedTip,
+        "branch tip must still be the committed phase work",
+      );
+      assert.ok(existsSync(join(second.path, "phase-work.txt")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ensurePhaseWorktree refuses an existing path that is not a valid worktree and preserves its files", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-invalid-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-invalid-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+
+      const projectId = "proj-invalid";
+      const phaseId = "06-dead-path";
+      const deadPath = join(dataDir, "worktrees", projectId, phaseId);
+      mkdirSync(join(deadPath, "docs"), { recursive: true });
+      writeFileSync(join(deadPath, "docs", "PHASE.md"), "# Phase\n");
+      writeFileSync(join(deadPath, ".env"), "A=1\n");
+
+      assert.throws(
+        () =>
+          ensurePhaseWorktree({ projectRoot: root, projectId, phaseId, dataDir }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.match(message, new RegExp(phaseId));
+          assert.match(message, /slop\//);
+          assert.match(message, /not a usable git worktree/);
+          return true;
+        },
+      );
+
+      // Refuse-and-preserve: nothing deleted, nothing recreated, no branch.
+      assert.ok(existsSync(join(deadPath, "docs", "PHASE.md")));
+      assert.ok(existsSync(join(deadPath, ".env")));
+      assert.equal(existsSync(join(deadPath, ".git")), false);
+      const status = getProjectGitStatus(root);
+      assert.equal(status.phaseBranches.includes(`slop/${phaseId}`), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("removePhaseWorktree preserves the phase branch unless branch deletion is opted in", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-keepbranch-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-keepbranch-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+
+      const projectId = "proj-keepbranch";
+      const phaseId = "09-complete";
+      const branch = `slop/${phaseId}`;
+      const wt = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+      });
+      writeFileSync(join(wt.path, "done.txt"), "ok\n");
+      git(wt.path, ["add", "-A"]);
+      git(wt.path, ["commit", "-m", "feat: done"]);
+      const tip = git(wt.path, ["rev-parse", "HEAD"]);
+
+      // Complete-path shape: remove the directory but keep the merged branch.
+      const removed = removePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+        deleteBranch: false,
+      });
+      assert.equal(removed.ok, true, removed.message);
+      assert.equal(removed.removedWorktree, true);
+      assert.equal(removed.deletedBranch, false);
+      assert.equal(existsSync(wt.path), false);
+
+      const status = getProjectGitStatus(root);
+      assert.equal(status.phaseBranches.includes(branch), true);
+      assert.equal(git(root, ["rev-parse", branch]), tip);
+
+      // And re-provisioning that phase starts from the surviving history.
+      writeFileSync(join(root, "README.md"), "# demo\n\nmain moved on\n");
+      git(root, ["commit", "-am", "main moves on"]);
+      const recreated = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+      });
+      assert.equal(git(recreated.path, ["rev-parse", "HEAD"]), tip);
+      assert.ok(existsSync(join(recreated.path, "done.txt")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

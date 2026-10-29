@@ -1929,4 +1929,39 @@ Database tables exist after migrate.
       false,
     );
   });
+
+  it("isDatabasePhase ignores non-goals in Scope prose (contract sections decide)", () => {
+    // Regression: a backend phase whose Scope says "no ... schema/drizzle
+    // migration" was classified as a DB phase and then failed the DDL gate
+    // (database-artifacts exit 1) for tables it never planned.
+    const negatedScope = `# Phase
+
+## Scope
+
+This is an internal bugfix in the orchestrator; no registry installs, \`npm link\`,
+schema/drizzle migration, or frozen-build rebuild are required.
+
+## File Changes
+
+- packages/mastra/src/orchestrator/index.ts — EDIT
+
+## Success Criteria
+
+- Build fails fast with the worktree path and manifest name.
+
+## Automated Checks
+
+\`\`\`bash
+grep -q 'package.json' packages/mastra/src/orchestrator/index.ts || exit 1
+\`\`\`
+`;
+    assert.equal(isDatabasePhase(negatedScope), false);
+
+    // The same keywords in the executable contract do classify the phase.
+    const contractDdl = negatedScope.replace(
+      "- packages/mastra/src/orchestrator/index.ts — EDIT",
+      "- docker/init-db.sql — NEW (drizzle schema migration)",
+    );
+    assert.equal(isDatabasePhase(contractDdl), true);
+  });
 });
