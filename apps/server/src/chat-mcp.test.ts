@@ -110,10 +110,16 @@ describe("chat MCP tool registry", () => {
   it("dispatchSlopcontrolTool rejects unknown tools", async () => {
     const result = await dispatchSlopcontrolTool("not_a_real_slopcontrol_tool", {});
     assert.equal(result.isError, true);
+    const text = result.content[0]?.text ?? "";
+    assert.ok(text.includes("Unknown tool"), text);
+    // Near-miss suggestions come from the live registry (BD-MCP-NEAR-MISS).
+    const registryNames = SLOPCONTROL_MCP_TOOLS.map((t) => t.name);
     assert.ok(
-      result.content[0]?.text.includes("Unknown tool"),
-      result.content[0]?.text,
+      registryNames.some((name) => text.includes(name)),
+      `expected a registry near-miss name in: ${text}`,
     );
+    // The `slopcontrol__<name>` id form is discoverable from the error text.
+    assert.ok(text.includes("slopcontrol__"), text);
   });
 });
 

@@ -149,7 +149,10 @@ import {
   applyPlanAcceptanceTicks,
   bindAcceptedPlanLoopToPhase,
   assertPlanLoopVersionAcceptable,
+  assertPlanLoopVersionsReconciled,
   PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR,
+  PLAN_LOOP_INVALID_VERSION_ACCEPT_ERROR,
+  PLAN_LOOP_VERSION_DEFECT_ERROR,
   allocateNextPlanLoopVersion,
   assertActivePlanLoopBase,
   buildPlanLoopVersionTree,
@@ -202,6 +205,10 @@ import {
   wantsLiveStream,
   workingStubFromBound,
 } from "./live-turn-http.js";
+import {
+  handlePlanLoopRouteError,
+  writePlanLoopTerminalJson,
+} from "./plan-loop-route-guard.js";
 import { createLoopChatTurn } from "./loop-chat-http.js";
 import {
   advanceMarketingReleaseOnPhaseComplete,
@@ -347,6 +354,19 @@ app.use((req, res, next) => {
 
 function getRuntime(projectRoot: string) {
   return getSlopcontrolRuntime(defaultDataDir(), projectRoot);
+}
+
+/**
+ * True when a store-side gate refused an invalid / unreconciled plan version.
+ * Recoverable: answer 409 with the `plan_loop_retry` hint (retry or revise)
+ * rather than re-running the same invalid accept/promote. Malformed feature
+ * input is a 400 — it is caller input, not a discarded version.
+ */
+function isPlanLoopVersionGateError(errMsg: string): boolean {
+  return (
+    errMsg.includes(PLAN_LOOP_INVALID_VERSION_ACCEPT_ERROR) ||
+    errMsg.includes(PLAN_LOOP_VERSION_DEFECT_ERROR)
+  );
 }
 
 function touchRunStage(runId: string, stage: RunStage, iterationCount?: number): void {
@@ -2914,14 +2934,17 @@ app.post("/projects/:id/plan-loops", async (req, res) => {
         liveTurns.complete(bound.turnId, "interrupted", {
           partialReply: recovery,
         });
-        res.status(499).json({
-          error: "interrupted",
-          code: "interrupted",
-          loopId: meta.id,
-          notes: recovery,
-          reply: recovery,
-          messages: planChat.messages(),
-        });
+        // Guarded terminal write: never write after a response was flushed.
+        if (!res.headersSent && !res.writableEnded) {
+          res.status(499).json({
+            error: "interrupted",
+            code: "interrupted",
+            loopId: meta.id,
+            notes: recovery,
+            reply: recovery,
+            messages: planChat.messages(),
+          });
+        }
         return;
       }
       throw genErr;
@@ -2989,15 +3012,20 @@ app.post("/projects/:id/plan-loops", async (req, res) => {
       bound.completeDone(planStartPayload);
       return;
     }
-    res.status(201).json(planStartPayload);
-  } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    log.error("plan-loop", "start failed", {
+    // Guarded terminal write: a post-response rejection must never double-write.
+    writePlanLoopTerminalJson(res, 201, planStartPayload, {
+      action: "start",
       projectId: project.id,
       loopId: meta.id,
-      error: errMsg,
     });
-    res.status(500).json({ error: errMsg, loop: meta, loopId: meta.id });
+  } catch (error) {
+    handlePlanLoopRouteError({
+      res,
+      error,
+      action: "start",
+      context: { projectId: project.id, loopId: meta.id },
+      body: (errMsg) => ({ error: errMsg, loop: meta, loopId: meta.id }),
+    });
   }
 });
 
@@ -3129,14 +3157,17 @@ app.post("/projects/:id/plan-loops/:loopId/continue", async (req, res) => {
         liveTurns.complete(bound.turnId, "interrupted", {
           partialReply: recovery,
         });
-        res.status(499).json({
-          error: "interrupted",
-          code: "interrupted",
-          loopId: working.id,
-          notes: recovery,
-          reply: recovery,
-          messages: planChat.messages(),
-        });
+        // Guarded terminal write: never write after a response was flushed.
+        if (!res.headersSent && !res.writableEnded) {
+          res.status(499).json({
+            error: "interrupted",
+            code: "interrupted",
+            loopId: working.id,
+            notes: recovery,
+            reply: recovery,
+            messages: planChat.messages(),
+          });
+        }
         return;
       }
       throw genErr;
@@ -3204,15 +3235,20 @@ app.post("/projects/:id/plan-loops/:loopId/continue", async (req, res) => {
       bound.completeDone(planContinuePayload);
       return;
     }
-    res.json(planContinuePayload);
-  } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    log.error("plan-loop", "continue failed", {
+    // Guarded terminal write: a post-response rejection must never double-write.
+    writePlanLoopTerminalJson(res, 200, planContinuePayload, {
+      action: "continue",
       projectId: project.id,
       loopId: working.id,
-      error: errMsg,
     });
-    res.status(500).json({ error: errMsg, loop: working, loopId: working.id });
+  } catch (error) {
+    handlePlanLoopRouteError({
+      res,
+      error,
+      action: "continue",
+      context: { projectId: project.id, loopId: working.id },
+      body: (errMsg) => ({ error: errMsg, loop: working, loopId: working.id }),
+    });
   }
 });
 
@@ -3255,30 +3291,52 @@ app.put("/projects/:id/plan-loops/:loopId/acceptance", (req, res) => {
     res.status(404).json({ error: "Plan loop not found" });
     return;
   }
-  const prior =
-    readPlanLoopAcceptance(project.rootPath, meta.id) ??
-    seedPlanLoopAcceptance({
+  try {
+    // Store-side gate (BD-PLANLOOP-INVALID-GATE): refuse ticking an invalidated
+    // or otherwise unreconciled current version instead of persisting ticks.
+    assertPlanLoopVersionsReconciled({
       projectRoot: project.rootPath,
       loopId: meta.id,
-      version: meta.currentVersion || 1,
+      version: meta.currentVersion,
     });
-  const features = applyPlanAcceptanceTicks({
-    features: prior.features,
-    nextFeatures: Array.isArray(req.body?.features)
-      ? req.body.features
-      : undefined,
-    acceptedFeatureIds: Array.isArray(req.body?.acceptedFeatureIds)
-      ? req.body.acceptedFeatureIds.map(String)
-      : undefined,
-  });
-  const acceptance = {
-    version: meta.currentVersion || prior.version,
-    features,
-    acceptedAt: prior.acceptedAt,
-    updatedAt: new Date().toISOString(),
-  };
-  writePlanLoopAcceptance(project.rootPath, meta.id, acceptance);
-  res.json({ loop: meta, loopId: meta.id, acceptance });
+    const prior =
+      readPlanLoopAcceptance(project.rootPath, meta.id) ??
+      seedPlanLoopAcceptance({
+        projectRoot: project.rootPath,
+        loopId: meta.id,
+        version: meta.currentVersion || 1,
+      });
+    const features = applyPlanAcceptanceTicks({
+      features: prior.features,
+      nextFeatures: Array.isArray(req.body?.features)
+        ? req.body.features
+        : undefined,
+      acceptedFeatureIds: Array.isArray(req.body?.acceptedFeatureIds)
+        ? req.body.acceptedFeatureIds.map(String)
+        : undefined,
+    });
+    const acceptance = {
+      version: meta.currentVersion || prior.version,
+      features,
+      acceptedAt: prior.acceptedAt,
+      updatedAt: new Date().toISOString(),
+    };
+    // writePlanLoopAcceptance validates feature shape before persisting.
+    writePlanLoopAcceptance(project.rootPath, meta.id, acceptance);
+    res.json({ loop: meta, loopId: meta.id, acceptance });
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (isPlanLoopVersionGateError(errMsg)) {
+      res.status(409).json({
+        error: errMsg,
+        loop: meta,
+        loopId: meta.id,
+        hint: "plan_loop_retry",
+      });
+      return;
+    }
+    res.status(400).json({ error: errMsg, loop: meta, loopId: meta.id });
+  }
 });
 
 app.post("/projects/:id/plan-loops/:loopId/accept", (req, res) => {
@@ -3336,7 +3394,11 @@ app.post("/projects/:id/plan-loops/:loopId/accept", (req, res) => {
     });
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    if (errMsg.includes(PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR) || /usedScaffold|failure plan/i.test(errMsg)) {
+    if (
+      errMsg.includes(PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR) ||
+      /usedScaffold|failure plan/i.test(errMsg) ||
+      isPlanLoopVersionGateError(errMsg)
+    ) {
       res.status(409).json({
         error: errMsg,
         loop: meta,
@@ -3371,6 +3433,11 @@ app.post("/projects/:id/plan-loops/:loopId/promote", async (req, res) => {
   }
   const promoteVersion = meta.acceptedVersion ?? meta.currentVersion;
   try {
+    assertPlanLoopVersionsReconciled({
+      projectRoot: project.rootPath,
+      loopId: meta.id,
+      version: promoteVersion,
+    });
     assertPlanLoopVersionAcceptable(project.rootPath, meta.id, promoteVersion);
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
@@ -3530,7 +3597,10 @@ app.post("/projects/:id/plan-loops/:loopId/promote", async (req, res) => {
     });
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    if (errMsg.includes(PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR) || /usedScaffold|failure plan/i.test(errMsg)) {
+    if (
+      errMsg.includes(PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR) ||
+      isPlanLoopVersionGateError(errMsg)
+    ) {
       res.status(409).json({
         error: errMsg,
         loop: meta,
@@ -3624,14 +3694,17 @@ app.post("/projects/:id/plan-loops/:loopId/retry", async (req, res) => {
         liveTurns.complete(bound.turnId, "interrupted", {
           partialReply: recovery,
         });
-        res.status(499).json({
-          error: "interrupted",
-          code: "interrupted",
-          loopId: meta.id,
-          notes: recovery,
-          reply: recovery,
-          messages: planChat.messages(),
-        });
+        // Guarded terminal write: never write after a response was flushed.
+        if (!res.headersSent && !res.writableEnded) {
+          res.status(499).json({
+            error: "interrupted",
+            code: "interrupted",
+            loopId: meta.id,
+            notes: recovery,
+            reply: recovery,
+            messages: planChat.messages(),
+          });
+        }
         return;
       }
       throw genErr;
@@ -3685,10 +3758,20 @@ app.post("/projects/:id/plan-loops/:loopId/retry", async (req, res) => {
       bound.completeDone(retryPayload);
       return;
     }
-    res.json(retryPayload);
+    // Guarded terminal write: a post-response rejection must never double-write.
+    writePlanLoopTerminalJson(res, 200, retryPayload, {
+      action: "retry",
+      projectId: project.id,
+      loopId: meta.id,
+    });
   } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    res.status(500).json({ error: errMsg, loop: meta, loopId: meta.id });
+    handlePlanLoopRouteError({
+      res,
+      error,
+      action: "retry",
+      context: { projectId: project.id, loopId: meta.id },
+      body: (errMsg) => ({ error: errMsg, loop: meta, loopId: meta.id }),
+    });
   }
 });
 

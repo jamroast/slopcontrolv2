@@ -837,8 +837,95 @@ export function isPlanLoopFailureOrScaffoldDocument(plan: string): boolean {
 export const PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR =
   "usedScaffold / failure plan — call plan_loop_retry";
 
+export const PLAN_LOOP_INVALID_VERSION_ACCEPT_ERROR =
+  "plan version is invalid (discarded) — call plan_loop_retry for a fresh version, or plan_loop_continue to revise";
+
+export const PLAN_LOOP_VERSION_DEFECT_ERROR =
+  "plan loop version state needs reconcile — call plan_loop_retry for a fresh version, or plan_loop_continue to revise";
+
+export const PLAN_LOOP_FEATURE_VALIDATE_ERROR = "Invalid acceptance features";
+
+/** One disagreement between loop meta and the on-disk version tree. */
+export type PlanLoopVersionDefect = {
+  kind: "invalid_version" | "missing_version";
+  version: number;
+  role: string;
+  message: string;
+};
+
 /**
- * Reject accept/promote when version META.usedScaffold or PLAN.md is a failure stub.
+ * Reconcile meta.currentVersion / meta.acceptedVersion (and an explicitly
+ * requested version) against the version tree on disk. A pointer that has no
+ * PLAN.md, or that resolves to a version marked `status: "invalid"`, is a
+ * defect: accept/promote must fail closed with a retry/revise path instead of
+ * persisting an accepted state for a discarded version.
+ */
+export function reconcilePlanLoopVersionState(opts: {
+  projectRoot: string;
+  loopId: string;
+  version?: number;
+}): {
+  defects: PlanLoopVersionDefect[];
+  tree: { tip: number; versions: PlanLoopVersionTreeNode[] };
+} {
+  const meta = readPlanLoopMeta(opts.projectRoot, opts.loopId);
+  const tree = buildPlanLoopVersionTree(opts.projectRoot, opts.loopId);
+  const defects: PlanLoopVersionDefect[] = [];
+  const inspected = new Set<number>();
+  const inspect = (version: number | undefined, role: string): void => {
+    if (version == null || !Number.isFinite(version) || version < 1) return;
+    if (inspected.has(version)) return;
+    inspected.add(version);
+    if (!planLoopVersionExists(opts.projectRoot, opts.loopId, version)) {
+      defects.push({
+        kind: "missing_version",
+        version,
+        role,
+        message: `${role} points at v${version}, but that version has no PLAN.md`,
+      });
+      return;
+    }
+    const vm = readPlanLoopVersionMeta(opts.projectRoot, opts.loopId, version);
+    if (vm?.status === "invalid") {
+      defects.push({
+        kind: "invalid_version",
+        version,
+        role,
+        message: `${role} points at invalid v${version}${
+          vm.invalidReason ? ` (discarded: ${vm.invalidReason})` : ""
+        }`,
+      });
+    }
+  };
+  if (opts.version !== undefined) inspect(opts.version, "requested version");
+  if (meta) {
+    if (meta.currentVersion >= 1) {
+      inspect(meta.currentVersion, "meta.currentVersion");
+    }
+    if (meta.acceptedVersion !== undefined) {
+      inspect(meta.acceptedVersion, "meta.acceptedVersion");
+    }
+  }
+  return { defects, tree };
+}
+
+export function assertPlanLoopVersionsReconciled(opts: {
+  projectRoot: string;
+  loopId: string;
+  version?: number;
+}): void {
+  const { defects } = reconcilePlanLoopVersionState(opts);
+  if (defects.length === 0) return;
+  throw new Error(
+    `${PLAN_LOOP_VERSION_DEFECT_ERROR}: ${defects
+      .map((defect) => defect.message)
+      .join("; ")}`,
+  );
+}
+
+/**
+ * Reject accept/promote when version META.usedScaffold, status is invalid, or
+ * PLAN.md is a failure stub.
  */
 export function assertPlanLoopVersionAcceptable(
   projectRoot: string,
@@ -846,6 +933,14 @@ export function assertPlanLoopVersionAcceptable(
   version: number,
 ): void {
   const vm = readPlanLoopVersionMeta(projectRoot, loopId, version);
+  // BD-PLANLOOP-INVALID-GATE: single choke point shared by accept + promote/bind.
+  if (vm?.status === "invalid") {
+    throw new Error(
+      `v${version}: ${PLAN_LOOP_INVALID_VERSION_ACCEPT_ERROR}${
+        vm.invalidReason ? ` (discarded: ${vm.invalidReason})` : ""
+      }`,
+    );
+  }
   if (vm?.usedScaffold) {
     throw new Error(PLAN_LOOP_SCAFFOLD_ACCEPT_ERROR);
   }
@@ -873,16 +968,67 @@ export function readPlanLoopAcceptance(
   }
 }
 
+/**
+ * Validate one acceptance checklist entry before it can be persisted. A
+ * malformed entry (missing/empty id, non-string label, non-boolean accepted)
+ * must never reach ACCEPTANCE.json (BD-PLANLOOP-FEATURE-VALIDATE).
+ */
+export function validatePlanLoopAcceptanceFeature(
+  value: unknown,
+  index: number,
+): PlanLoopAcceptanceFeature {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(
+      `${PLAN_LOOP_FEATURE_VALIDATE_ERROR}: entry [${index}] must be an object shaped like { id, label, accepted }`,
+    );
+  }
+  const record = value as Record<string, unknown>;
+  const id = typeof record.id === "string" ? record.id.trim() : "";
+  if (!id) {
+    throw new Error(
+      `${PLAN_LOOP_FEATURE_VALIDATE_ERROR}: entry [${index}] has an empty or non-string id — pass each checklist feature as { id, label, accepted } with a non-empty string id`,
+    );
+  }
+  if (record.label !== undefined && typeof record.label !== "string") {
+    throw new Error(
+      `${PLAN_LOOP_FEATURE_VALIDATE_ERROR}: entry [${index}] (${id}) label must be a string`,
+    );
+  }
+  if (record.accepted !== undefined && typeof record.accepted !== "boolean") {
+    throw new Error(
+      `${PLAN_LOOP_FEATURE_VALIDATE_ERROR}: entry [${index}] (${id}) accepted must be a boolean`,
+    );
+  }
+  const labelRaw =
+    typeof record.label === "string" ? record.label.trim() : "";
+  return { id, label: labelRaw || id, accepted: record.accepted === true };
+}
+
+export function validatePlanLoopAcceptanceFeatures(
+  features: unknown,
+): PlanLoopAcceptanceFeature[] {
+  if (!Array.isArray(features)) {
+    throw new Error(
+      `${PLAN_LOOP_FEATURE_VALIDATE_ERROR}: features must be an array of { id, label, accepted }`,
+    );
+  }
+  return features.map((feature, index) =>
+    validatePlanLoopAcceptanceFeature(feature, index),
+  );
+}
+
 export function writePlanLoopAcceptance(
   projectRoot: string,
   loopId: string,
   acceptance: PlanLoopAcceptance,
 ): void {
+  // Single choke point: never persist an empty/undefined id checklist entry.
+  const features = validatePlanLoopAcceptanceFeatures(acceptance.features);
   ensurePlanLoopDir(projectRoot, loopId);
   writeFileSync(
     planLoopAcceptancePath(projectRoot, loopId),
     `${JSON.stringify(
-      { ...acceptance, updatedAt: new Date().toISOString() },
+      { ...acceptance, features, updatedAt: new Date().toISOString() },
       null,
       2,
     )}\n`,
@@ -948,15 +1094,17 @@ export function applyPlanAcceptanceTicks(opts: {
   acceptedFeatureIds?: string[];
 }): PlanLoopAcceptanceFeature[] {
   if (opts.nextFeatures && opts.nextFeatures.length > 0) {
-    return opts.nextFeatures.map((f) => ({
-      id: String(f.id).trim(),
-      label: String(f.label ?? f.id).trim() || String(f.id),
-      accepted: Boolean(f.accepted),
-    }));
+    return validatePlanLoopAcceptanceFeatures(opts.nextFeatures);
   }
-  const accepted = new Set(
-    (opts.acceptedFeatureIds ?? []).map((id) => String(id).trim()).filter(Boolean),
-  );
+  const accepted = new Set<string>();
+  for (const id of opts.acceptedFeatureIds ?? []) {
+    if (typeof id !== "string" || !id.trim()) {
+      throw new Error(
+        `${PLAN_LOOP_FEATURE_VALIDATE_ERROR}: acceptedFeatureIds entries must be non-empty strings`,
+      );
+    }
+    accepted.add(id.trim());
+  }
   if (accepted.size === 0) {
     return opts.features.map((f) => ({ ...f }));
   }
@@ -1078,6 +1226,7 @@ export function acceptPlanLoop(
   if (!planLoopVersionExists(projectRoot, loopId, v)) {
     throw new Error(`Plan version v${v} missing for loop ${loopId}`);
   }
+  assertPlanLoopVersionsReconciled({ projectRoot, loopId, version: v });
   assertPlanLoopVersionAcceptable(projectRoot, loopId, v);
   const plan = readPlanLoopPlanMd(projectRoot, loopId, v);
   if (!plan?.trim()) throw new Error(`PLAN.md missing for v${v}`);
@@ -1166,6 +1315,11 @@ export function bindAcceptedPlanLoopToPhase(opts: {
     );
   }
   const version = meta.acceptedVersion ?? meta.currentVersion;
+  assertPlanLoopVersionsReconciled({
+    projectRoot: opts.projectRoot,
+    loopId: opts.loopId,
+    version,
+  });
   assertPlanLoopVersionAcceptable(opts.projectRoot, opts.loopId, version);
   const plan = readPlanLoopPlanMd(opts.projectRoot, opts.loopId, version);
   if (!plan?.trim()) {

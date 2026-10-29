@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatPlanLoopMcpEnvelope } from "./mcp-tools.js";
+import {
+  formatPlanLoopMcpEnvelope,
+  SLOPCONTROL_MCP_TOOLS,
+  suggestSlopcontrolToolNames,
+} from "./mcp-tools.js";
 
 describe("formatPlanLoopMcpEnvelope plan paging", () => {
   it("emits a plan_slice continuation hint when the plan is sliced", () => {
@@ -61,5 +65,25 @@ describe("formatPlanLoopMcpEnvelope plan paging", () => {
     });
     const out = formatPlanLoopMcpEnvelope(body, true);
     assert.ok(!out.includes("plan_slice:"), out);
+  });
+});
+
+describe("unknown-tool near-miss suggestions", () => {
+  it("suggests a registry name for a typo and accepts the slopcontrol__ form", () => {
+    const registryNames = new Set(SLOPCONTROL_MCP_TOOLS.map((t) => t.name));
+    const suggestions = suggestSlopcontrolToolNames("plan_loop_acceptt");
+    assert.ok(suggestions.length >= 1, "expected at least one near-miss name");
+    assert.equal(suggestions[0], "plan_loop_accept");
+    assert.ok(registryNames.has(suggestions[0]!));
+    // The `slopcontrol__<name>` id form resolves to the same near-miss.
+    const prefixed = suggestSlopcontrolToolNames("slopcontrol__plan_loop_acceptt");
+    assert.equal(prefixed[0], "plan_loop_accept");
+  });
+
+  it("never returns an empty suggestion list for an unrelated name", () => {
+    const suggestions = suggestSlopcontrolToolNames("totally_unknown_tool");
+    assert.ok(suggestions.length >= 1);
+    const registryNames = new Set(SLOPCONTROL_MCP_TOOLS.map((t) => t.name));
+    for (const name of suggestions) assert.ok(registryNames.has(name), name);
   });
 });

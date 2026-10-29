@@ -3169,6 +3169,74 @@ export async function retryAfterImpliedReviewApprove(opts: {
   return opts.retry();
 }
 
+function mcpEditDistance(a: string, b: string): number {
+  const left = a.toLowerCase();
+  const right = b.toLowerCase();
+  if (left === right) return 0;
+  if (!left.length) return right.length;
+  if (!right.length) return left.length;
+  let prev = Array.from({ length: right.length + 1 }, (_, i) => i);
+  let curr = new Array<number>(right.length + 1).fill(0);
+  for (let i = 1; i <= left.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= right.length; j++) {
+      const cost = left.charAt(i - 1) === right.charAt(j - 1) ? 0 : 1;
+      const deletion = (prev[j] ?? 0) + 1;
+      const insertion = (curr[j - 1] ?? 0) + 1;
+      const substitution = (prev[j - 1] ?? 0) + cost;
+      curr[j] = Math.min(deletion, insertion, substitution);
+    }
+    const swap = prev;
+    prev = curr;
+    curr = swap;
+  }
+  return prev[right.length] ?? 0;
+}
+
+function mcpCommonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (
+    i < limit &&
+    a.charAt(i).toLowerCase() === b.charAt(i).toLowerCase()
+  ) {
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Near-miss suggestions for an unknown MCP tool (BD-MCP-NEAR-MISS).
+ * Scores the registry names by edit distance, shared prefix, and substring
+ * containment; always returns at least one candidate so the caller can see the
+ * real tool ids. Accepts the `slopcontrol__<name>` form as input too.
+ */
+export function suggestSlopcontrolToolNames(name: string, limit = 3): string[] {
+  const candidates = SLOPCONTROL_MCP_TOOLS.map((tool) => tool.name);
+  if (candidates.length === 0) return [];
+  const trimmed = name.trim().toLowerCase();
+  const normalized = trimmed.startsWith("slopcontrol__")
+    ? trimmed.slice("slopcontrol__".length)
+    : trimmed;
+  if (!normalized) return candidates.slice(0, Math.max(1, limit));
+  const scored = candidates.map((candidate) => {
+    const lower = candidate.toLowerCase();
+    const distance = mcpEditDistance(normalized, lower);
+    const prefix = mcpCommonPrefixLength(normalized, lower);
+    const contains =
+      normalized.length >= 3 &&
+      (lower.includes(normalized) || normalized.includes(lower));
+    return {
+      name: candidate,
+      score: distance - prefix * 0.5 - (contains ? 3 : 0),
+    };
+  });
+  scored.sort(
+    (a, b) => a.score - b.score || a.name.localeCompare(b.name),
+  );
+  return scored.slice(0, Math.max(1, limit)).map((entry) => entry.name);
+}
+
 export async function dispatchSlopcontrolTool(
   name: string,
   args: Record<string, unknown>,
@@ -6166,8 +6234,18 @@ export async function dispatchSlopcontrolTool(
     }
 
     log.warn("mcp", `unknown tool ${name}`);
+    const suggestions = suggestSlopcontrolToolNames(name);
+    const closest = suggestions.length
+      ? ` Closest registry tools: ${suggestions.join(", ")}.`
+      : "";
+    const example = suggestions[0] ?? "list_projects";
     return {
-      content: [{ type: "text", text: `Unknown tool: ${name}` }],
+      content: [
+        {
+          type: "text",
+          text: `Unknown tool: ${name}.${closest} SlopControl tools may be addressed as slopcontrol__<name> (e.g. slopcontrol__${example}).`,
+        },
+      ],
       isError: true,
     };
 }
