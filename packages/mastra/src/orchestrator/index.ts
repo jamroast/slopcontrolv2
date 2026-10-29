@@ -164,6 +164,7 @@ import {
   writePhaseDoc,
   writePhaseStatus,
   writeResearch,
+  resolveTerminalPhaseStatus,
   writeRoadmap,
   writeRunMemory,
   writeTokensCss,
@@ -1689,6 +1690,24 @@ async function runBuild(
   runner: CommandRunner = runCommand,
 ): Promise<{ output: string; exitCode: number }> {
   const config = readProjectConfig(project.rootPath);
+  // Fast-fail precondition: a worktree that lost its manifest (e.g. only
+  // .env*/phase docs survived) must not reach the build command, where it
+  // surfaces as an opaque `npm` ENOENT / exit 254. Name the worktree path and
+  // the missing manifest explicitly instead. `verify`-only paths never reach
+  // runBuild (the build step runs for mode full/build only).
+  if (!existsSync(join(cwd, "package.json"))) {
+    return {
+      output: [
+        "Build precondition failed: no package.json in the worktree.",
+        `worktree: ${cwd}`,
+        "missing manifest: package.json",
+        `buildCommand not run: ${config.buildCommand}`,
+        "Re-provision the phase worktree so it contains the project manifest, then retry.",
+        "(A worktree missing package.json cannot build — do not symlink or copy it from the main tree.)",
+      ].join("\n"),
+      exitCode: 1,
+    };
+  }
   return runner(config.buildCommand, cwd);
 }
 
@@ -10793,6 +10812,15 @@ ${extractSection(phaseDoc, /Brand/i)?.trim().slice(0, 400) || phase.description}
       worktreeBranch?: string;
     } => {
       persistHandoff(stage);
+      // Single choke point for the orchestrator's status.json: every terminal
+      // develop path funnels through finishDevelop, so status can never be left
+      // at "developing" when the run has a terminal stage. The mapping is shared
+      // with the dev-server store writer (resolveTerminalPhaseStatus).
+      writePhaseStatus(
+        project.rootPath,
+        phase.id,
+        resolveTerminalPhaseStatus(stage),
+      );
       terminalStage = stage;
       return {
         stage,
@@ -12029,7 +12057,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
                 projectId: project.id,
                 phaseId: phase.id,
                 dataDir: this.ctx.dataDir,
-                deleteBranch: true,
+                deleteBranch: false,
               });
               log(project, run, `--- ${removed.message} ---`);
             } catch (error) {
@@ -13184,7 +13212,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
             projectId: project.id,
             phaseId: phase.id,
             dataDir: this.ctx.dataDir,
-            deleteBranch: true,
+            deleteBranch: false,
           });
           log(project, run, `--- ${removed.message} ---`);
           mergeInfo.worktreePresent = false;

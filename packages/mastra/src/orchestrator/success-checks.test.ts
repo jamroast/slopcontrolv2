@@ -158,6 +158,9 @@ describe("runSuccessChecks", () => {
     const root = mkdtempSync(join(tmpdir(), "slop-checks-"));
     try {
       mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      // Full mode runs the build step, whose precondition requires a manifest.
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
       writeConfig(root, {
         buildCommand: "echo build-ok",
         testCommand: "npm test",
@@ -193,6 +196,9 @@ describe("runSuccessChecks", () => {
     const root = mkdtempSync(join(tmpdir(), "slop-auto-"));
     try {
       mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      // Full mode runs the build step, whose precondition requires a manifest.
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
       writeConfig(root, {
         buildCommand: "echo build-ok",
         testCommand: "npm test",
@@ -642,10 +648,107 @@ awk '/x/,/y/' file.ts | grep -q 'a.*b.*c' || exit 1`);
     }
   });
 
+  it("build mode fails fast with the worktree path and package.json when the manifest is missing", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-build-nomanifest-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      // Dead worktree shape: config + phase docs, no package.json / source.
+      writeConfig(root, {
+        buildCommand: "npm run build",
+        testCommand: "npm test",
+      });
+
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc(),
+        root,
+        {
+          mode: "build",
+          runner: async (command) => {
+            calls.push(command);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.firstFailure?.name, "build");
+      assert.match(result.firstFailure?.output ?? "", /package\.json/);
+      assert.ok(
+        (result.firstFailure?.output ?? "").includes(root),
+        `expected the fail-fast output to name the worktree path ${root}`,
+      );
+      assert.ok(
+        !calls.includes("npm run build"),
+        `buildCommand must not run without a manifest (calls: ${calls.join(", ")})`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the database-artifacts gate for a DB phase and skips it for Scope non-goals", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-db-gate-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const runner: CommandRunner = async () => ({ output: "ok\n", exitCode: 0 });
+
+      const dbPhase = validPhaseDoc().replace(
+        "- file.ts",
+        "- docker/init-db.sql — NEW (CREATE TABLE users)",
+      );
+      const dbResult = await runSuccessChecks(fakeProject(root), dbPhase, root, {
+        mode: "verify",
+        runner,
+      });
+      assert.equal(dbResult.ok, false);
+      assert.equal(dbResult.firstFailure?.name, "database-artifacts");
+
+      // Same DDL vocabulary as a non-goal in Scope prose: not a DB phase.
+      const nonGoalPhase = `# Phase
+
+## Scope
+
+Backend bugfix; no registry installs, \`npm link\`, schema/drizzle migration.
+
+## File Changes
+
+- file.ts
+
+## Success Criteria
+
+Works
+
+## Automated Checks
+
+\`\`\`bash
+echo ok
+\`\`\`
+`;
+      const nonGoalResult = await runSuccessChecks(
+        fakeProject(root),
+        nonGoalPhase,
+        root,
+        { mode: "verify", runner },
+      );
+      assert.equal(nonGoalResult.ok, true, nonGoalResult.output);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("build mode runs build but skips testCommand and automated checks", async () => {
     const root = mkdtempSync(join(tmpdir(), "slop-build-gate-"));
     try {
       mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      // Build mode runs the build step, whose precondition requires a manifest.
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
       writeConfig(root, {
         buildCommand: "echo build-ok",
         testCommand: "npm test",
@@ -788,6 +891,9 @@ describe("empty automated-checks gate", () => {
     const root = mkdtempSync(join(tmpdir(), "slop-empty-suite-"));
     try {
       mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      // Full mode runs the build step, whose precondition requires a manifest.
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
       writeConfig(root, {
         buildCommand: "echo build-ok",
         testCommand: "echo tests-ok",
@@ -839,6 +945,9 @@ No automated checks required (manual review only).
     const root = mkdtempSync(join(tmpdir(), "slop-doconly-"));
     try {
       mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      // Full mode runs the build step, whose precondition requires a manifest.
+      writeFileSync(join(root, "package.json"), "{}\n");
+      mkdirSync(join(root, "node_modules"), { recursive: true });
       writeConfig(root, {
         buildCommand: "echo build-ok",
         testCommand: "echo tests-ok",

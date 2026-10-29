@@ -22,6 +22,7 @@ import {
   type IterationMemoryEntry,
   type PhaseStatus,
   type ProjectConfig,
+  type RunStage,
 } from "@slopcontrol/types";
 import {
   extractMarkdownDocument,
@@ -1239,6 +1240,56 @@ export function harvestTokensCssFromAgentOutput(agentOutput: string): string {
 }
 
 
+/**
+ * Terminal run stages that round-trip verbatim into a persisted `PhaseStatus`.
+ *
+ * `"failed"` is deliberately excluded: it is a terminal `RunStage`, but it is
+ * not a value of `PhaseStatusSchema` (phase `status.json` / store phase status),
+ * so it is only surfaced by the wide overload used by the dev-server store.
+ */
+export type TerminalPhaseStatusStage = Extract<
+  PhaseStatus,
+  "complete" | "blocked" | "interrupted"
+>;
+
+/**
+ * Single source of truth for terminal `RunStage` → phase status.
+ *
+ * Both writers route through this mapping so they cannot drift:
+ * - orchestrator `status.json` writer: `finishDevelop` → `writePhaseStatus`
+ * - dev-server store writer: `executeRetryVerify` / `executeRetryRootVerify`
+ *   → `updatePhaseStatus`
+ *
+ * `"interrupted"` stays `"interrupted"` on purpose: a green `retryVerify` does
+ * not merge or complete the phase (`retry_development` still has to merge and
+ * stamp `complete`), so it must never be coerced to `"complete"` (which would
+ * claim an unmerged phase is done) or to `"developing"` (which would erase the
+ * terminal state).
+ *
+ * Terminal stages map to themselves; `"developing"` and any unrecognized /
+ * undefined stage map to `"developing"`.
+ */
+export function resolveTerminalPhaseStatus(
+  stage: TerminalPhaseStatusStage | "developing" | undefined,
+): PhaseStatus;
+export function resolveTerminalPhaseStatus(
+  stage: RunStage | undefined,
+): PhaseStatus | "failed";
+export function resolveTerminalPhaseStatus(
+  stage: RunStage | undefined,
+): PhaseStatus | "failed" {
+  switch (stage) {
+    case "complete":
+    case "blocked":
+    case "interrupted":
+    case "failed":
+      return stage;
+    default:
+      // "developing" plus any non-terminal / unrecognized / undefined stage.
+      return "developing";
+  }
+}
+
 export function writePhaseStatus(
   projectRoot: string,
   phaseId: string,
@@ -1916,17 +1967,47 @@ export function countErrors(output: string): number {
     ).length;
 }
 
-/** Heuristic: phase affirmatively plans DB / DDL artifacts (not bare "docker"). */
+/**
+ * Sections that carry a phase's executable contract. Scope/Background prose is
+ * deliberately excluded: a non-goal such as "no registry installs, npm link,
+ * schema/drizzle migration" names the same keywords a DB phase uses, and
+ * scanning the whole doc turned unrelated backend phases into DB phases that
+ * then failed a DDL gate they never planned (database-artifacts exit 1).
+ *
+ * This is structural section extraction (`extractSection`) over the contract
+ * the phase is executed against, not free-prose keyword matching.
+ */
+const DATABASE_PHASE_CONTRACT_SECTIONS = [
+  /^##\s+File Changes\s*$/im,
+  /^##\s+Success Criteria\s*$/im,
+  /^##\s+Automated Checks\s*$/im,
+];
+
+/** Contract evidence a phase is executed against (whole doc when unscoped). */
+function databasePhaseEvidence(phaseDoc: string): string {
+  const evidence = DATABASE_PHASE_CONTRACT_SECTIONS.map(
+    (title) => extractSection(phaseDoc, title) ?? "",
+  )
+    .filter((body) => body.trim().length > 0)
+    .join("\n");
+  return evidence.trim() ? evidence : phaseDoc;
+}
+
+/**
+ * Structural: phase's executable contract affirmatively plans DB / DDL
+ * artifacts (not bare "docker", and never a negation in Scope prose).
+ */
 export function isDatabasePhase(phaseDoc: string): boolean {
+  const evidence = databasePhaseEvidence(phaseDoc);
   // Affirmative DDL signals only — "no docker compose" / negation must not match.
-  if (/CREATE\s+TABLE/i.test(phaseDoc)) return true;
-  if (/init-db\.sql/i.test(phaseDoc)) return true;
-  if (/database tables/i.test(phaseDoc)) return true;
-  if (/\bpostgres(ql)?\b/i.test(phaseDoc)) return true;
+  if (/CREATE\s+TABLE/i.test(evidence)) return true;
+  if (/init-db\.sql/i.test(evidence)) return true;
+  if (/database tables/i.test(evidence)) return true;
+  if (/\bpostgres(ql)?\b/i.test(evidence)) return true;
   // drizzle alone is weak; require schema/migrate/sql path context
   if (
-    /\bdrizzle\b/i.test(phaseDoc) &&
-    /\b(schema|migrate|migration|\.sql)\b/i.test(phaseDoc)
+    /\bdrizzle\b/i.test(evidence) &&
+    /\b(schema|migrate|migration|\.sql)\b/i.test(evidence)
   ) {
     return true;
   }
