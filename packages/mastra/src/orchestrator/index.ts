@@ -1884,6 +1884,18 @@ export async function runSuccessChecks(
      * root verify — gitignored node_modules never arrives via merge).
      */
     forceDepsInstall?: boolean;
+    /**
+     * Verify mode only: run the project build before testCommand.
+     *
+     * Post-merge root confirmation needs this. Build output (`dist`) is
+     * gitignored, so a merge never carries it: the root tree keeps whatever the
+     * last local build produced, and tests that import sibling workspace
+     * packages then fail on exports the merged sources already have ("does not
+     * provide an export named ..."). Rebuilding on the root first makes the
+     * confirmatory verify self-consistent instead of failing on stale,
+     * merge-invisible artifacts.
+     */
+    rebuildBeforeTest?: boolean;
     /** When set, claim-vs-proof can read phase design ACCEPTANCE / mock. */
     phaseId?: string;
     /** When set, claim-vs-proof gate issues are refined by the LLM judge. */
@@ -1897,6 +1909,8 @@ export async function runSuccessChecks(
   const parts: string[] = [];
   const steps: SuccessCheckStep[] = [];
   const runBuildStep = mode === "full" || mode === "build";
+  const rebuildForVerify =
+    mode === "verify" && opts?.rebuildBeforeTest === true;
   const runTestStep = mode === "full" || mode === "verify";
 
   // Resolve full project env + LLM test profile (technology-agnostic passthrough).
@@ -2062,7 +2076,7 @@ export async function runSuccessChecks(
     return null;
   };
 
-  if (runBuildStep) {
+  if (runBuildStep || rebuildForVerify) {
     const installFail = await tryDepsInstall();
     if (installFail) return installFail;
     const build = await runBuild(project, cwd, baseRunner);
@@ -11860,6 +11874,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
                   mode: "verify",
                   confirmatory: worktreeFullGatePassed,
                   forceDepsInstall: true,
+                  rebuildBeforeTest: true,
                   skipPhaseDocValidation: worktreeFullGatePassed,
                   phaseId: phase.id,
                   registry: this.ctx.registry,
@@ -11880,6 +11895,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
                     mode: "verify",
                     confirmatory: worktreeFullGatePassed,
                     forceDepsInstall: true,
+                    rebuildBeforeTest: true,
                     skipPhaseDocValidation: worktreeFullGatePassed,
                     phaseId: phase.id,
                     registry: this.ctx.registry,
@@ -13078,6 +13094,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
     let checks = await runSuccessChecks(project, phaseDoc, project.rootPath, {
       mode: "verify",
       forceDepsInstall: true,
+      rebuildBeforeTest: true,
       skipPhaseDocValidation: true,
       phaseId: phase.id,
       registry: this.ctx.registry,
@@ -13091,6 +13108,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
       checks = await runSuccessChecks(project, phaseDoc, project.rootPath, {
         mode: "verify",
         forceDepsInstall: true,
+        rebuildBeforeTest: true,
         skipPhaseDocValidation: true,
         phaseId: phase.id,
         registry: this.ctx.registry,
