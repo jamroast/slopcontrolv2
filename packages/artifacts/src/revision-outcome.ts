@@ -84,9 +84,10 @@ export function summarizeRevisionOutcome(outcome: RevisionOutcome): string {
       parts.push(`${key}=skipped`);
       continue;
     }
-    parts.push(
-      `${key}=${row.ok ? "ok" : "failed"}(${row.reason.replace(/\s+/g, " ").slice(0, 80)})`,
-    );
+    const collapsed = row.reason.replace(/\s+/g, " ");
+    const short = collapsed.slice(0, 80);
+    const marked = collapsed.length > 80 ? `${short}\u2026` : short;
+    parts.push(`${key}=${row.ok ? "ok" : "failed"}(${marked})`);
   }
   return parts.join(" ");
 }

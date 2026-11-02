@@ -114,6 +114,105 @@ describe("revision outcome", () => {
   });
 });
 
+describe("revision outcome summary truncation marker", () => {
+  const LONG_TAIL = "TAIL-BEYOND-THE-EIGHTY-CHARACTER-SLICE-MUST-STAY-VISIBLE";
+  const longReason = `revision rejected because the automated checks are not finite ${LONG_TAIL}`;
+
+  function failedPhaseOutcome(reason: string) {
+    return {
+      targets: "phase" as const,
+      ok: false,
+      updatedAt: new Date().toISOString(),
+      phase: {
+        artifact: "phase" as const,
+        attempted: true,
+        harvested: true,
+        changed: false,
+        ok: false,
+        reason,
+      },
+    };
+  }
+
+  it("#1 marks an over-long per-artefact reason with a U+2026 ellipsis", () => {
+    assert.ok(longReason.length > 80);
+    const text = summarizeRevisionOutcome(failedPhaseOutcome(longReason));
+    const expected = `phase=failed(${longReason.slice(0, 80)}\u2026)`;
+    assert.ok(
+      text.includes(expected),
+      `expected summary to contain ${JSON.stringify(expected)}, got ${JSON.stringify(text)}`,
+    );
+    assert.ok(!text.includes("..."), "must not use ASCII ellipsis");
+  });
+
+  it("#2 keeps the authoritative record lossless through write/read", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-revision-lossless-"));
+    try {
+      writeRevisionOutcome(root, "run-long", failedPhaseOutcome(longReason));
+      const read = readRevisionOutcome(root, "run-long");
+      assert.ok(read?.phase);
+      assert.equal(read.phase.reason, longReason);
+      assert.ok(read.phase.reason.includes(LONG_TAIL));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("#3 keeps the drafter-feedback per-artefact line full", () => {
+    const text = composeReviewRevisionFeedback({
+      revisionOutcome: failedPhaseOutcome(longReason),
+    });
+    assert.ok(
+      text.includes(`PHASE revision: ${longReason}`),
+      `expected full reason on PHASE line, got ${JSON.stringify(text)}`,
+    );
+  });
+
+  it("#4 leaves short reasons byte-identical and unmarked", () => {
+    const shortReason = "missing automated checks";
+    assert.ok(shortReason.length <= 80);
+    const text = summarizeRevisionOutcome(failedPhaseOutcome(shortReason));
+    assert.equal(
+      text,
+      `targets=phase ok=false phase=failed(${shortReason})`,
+    );
+    assert.ok(!text.includes("\u2026"));
+  });
+
+  it("#5 scopes the marker to the long per-artefact segment only", () => {
+    const text = summarizeRevisionOutcome({
+      targets: "both",
+      ok: false,
+      updatedAt: new Date().toISOString(),
+      research: {
+        artifact: "research",
+        attempted: true,
+        harvested: true,
+        changed: true,
+        ok: true,
+        reason: "applied",
+      },
+      phase: {
+        artifact: "phase",
+        attempted: true,
+        harvested: true,
+        changed: false,
+        ok: false,
+        reason: longReason,
+      },
+    });
+    assert.ok(text.includes("research=ok(applied)"));
+    assert.ok(!text.includes("applied\u2026"));
+    assert.ok(text.endsWith(")\u2026") === false);
+    const joined = text.split(" ");
+    assert.equal(joined[0], "targets=both");
+    assert.equal(joined[1], "ok=false");
+    assert.ok(!text.endsWith(`\u2026`), "outer summary must not be marked");
+    const occurrences = text.split("\u2026").length - 1;
+    assert.equal(occurrences, 1, "exactly one marker, on the long segment");
+  });
+});
+
 describe("revision feedback unfulfillable", () => {
   function verdictOutcome(unfulfillable: string[]) {
     return {
