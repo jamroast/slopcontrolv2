@@ -1,4 +1,4 @@
-# Phase 06-eliminate-the-silent-80-character-trunca
+# Phase 07-close-the-worktree-add-create-path-seam
 
-See `.slopcontrol/phases/06-eliminate-the-silent-80-character-trunca/PHASE.md` for the canonical phase plan.
+See `.slopcontrol/phases/07-close-the-worktree-add-create-path-seam/PHASE.md` for the canonical phase plan.
 Do not treat this root PHASE.md as the phase document.

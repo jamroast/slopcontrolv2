@@ -28,6 +28,10 @@ export const ON_PROCEED = {
     tool: "start_development",
     args: { autoDesign: true },
   },
+  interrupted: {
+    tool: "retry_development",
+    args: {},
+  },
 } as const satisfies Partial<Record<RunStage, ProceedCommand>>;
 
 export const ADVANCE_EVENT_TYPES = [

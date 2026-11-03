@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it } from "../test-api.js";
 import {
   phaseStatusPath,
   readPhaseStatus,
@@ -33,6 +33,31 @@ describe("resolveTerminalPhaseStatus", () => {
     assert.equal(green, "interrupted");
     assert.notEqual(green, "complete");
     assert.notEqual(green, "developing");
+  });
+});
+
+describe("operator recovery stamp from interrupted", () => {
+  it("re-stamps an interrupted phase to developing without routing it to complete", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-phase-recovery-"));
+    try {
+      const phaseId = "07-recovered";
+      // A stranded phase is persisted as interrupted; resolution alone keeps it.
+      writePhaseStatus(root, phaseId, resolveTerminalPhaseStatus("interrupted"));
+      assert.equal(readPhaseStatus(root, phaseId), "interrupted");
+      assert.notEqual(readPhaseStatus(root, phaseId), "complete");
+
+      // The operator recovery verb (retry_development handler) explicitly
+      // re-stamps developing — it never short-circuits to complete.
+      writePhaseStatus(root, phaseId, "developing");
+      assert.equal(readPhaseStatus(root, phaseId), "developing");
+      assert.notEqual(readPhaseStatus(root, phaseId), "complete");
+
+      // Only the subsequent develop loop's finishDevelop("complete") stamps it.
+      writePhaseStatus(root, phaseId, resolveTerminalPhaseStatus("complete"));
+      assert.equal(readPhaseStatus(root, phaseId), "complete");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

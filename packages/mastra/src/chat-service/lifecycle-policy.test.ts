@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it } from "../test-api.js";
 import { RunStageSchema, type RunStage } from "@slopcontrol/types";
 import {
   ADVANCE_EVENT_TYPES,
@@ -102,8 +102,8 @@ const EXPECTED = {
     unknown_error: { kind: "stop" },
   },
   interrupted: {
-    proceed: { kind: "stop" },
-    command_ok: { kind: "stop" },
+    proceed: { kind: "dispatch", tool: "retry_development" },
+    command_ok: { kind: "dispatch", tool: "retry_development" },
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
@@ -139,6 +139,27 @@ describe("decideAdvance matrix", () => {
     if (d.kind === "dispatch") {
       assert.equal(d.args.autoDesign, true);
     }
+  });
+
+  it("interrupted recovery dispatches retry_development without completing", () => {
+    for (const type of ["proceed", "command_ok"] as const) {
+      const d = decideAdvance("interrupted", { type });
+      assert.equal(d.kind, "dispatch");
+      if (d.kind === "dispatch") {
+        assert.equal(d.tool, "retry_development");
+        // The dispatch never asks the run to complete; only the follow-up
+        // develop loop (startDevelopment → finishDevelop("complete")) does.
+        assert.notEqual(d.tool, "complete");
+        assert.equal(d.args.stage, undefined);
+      }
+    }
+    // A terminal interrupted run is never advanced to complete by policy.
+    const complete = decideAdvance("interrupted", {
+      type: "unknown_error",
+      detail: "boom",
+    });
+    assert.equal(complete.kind, "stop");
+    assert.equal(decideAdvance("complete", { type: "proceed" }).kind, "stop");
   });
 });
 

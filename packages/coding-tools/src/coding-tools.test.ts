@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { describe, it } from "node:test";
+import { describe, it } from "./test-api.js";
 import {
   checkoutProjectBranch,
   ensureGitInitialized,
@@ -32,6 +32,7 @@ import {
   syncIgnoredArtifactsFromWorktree,
 } from "./git-worktree.js";
 import { toOpenCodeModel } from "./opencode-adapter.js";
+import { detectBuildToolchain } from "@slopcontrol/artifacts";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
@@ -454,6 +455,8 @@ None.
         dataDir,
       });
       assert.ok(existsSync(wt.path));
+      // Greenfield: no detected manifests, so the finish precondition is a no-op.
+      assert.deepEqual(detectBuildToolchain(root).matched, []);
       assert.ok(existsSync(join(root, ".git")));
       // HEAD must exist after ensureGitInitialized
       execFileSync("git", ["rev-parse", "HEAD"], {
@@ -1526,6 +1529,160 @@ None.
       assert.equal(existsSync(join(deadPath, ".git")), false);
       const status = getProjectGitStatus(root);
       assert.equal(status.phaseBranches.includes(`slop/${phaseId}`), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ensurePhaseWorktree refuses a partial worktree add and leaves the directory in place", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-partial-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-partial-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+
+      // Simulate a hook/failure that leaves a partial checkout: `worktree add`
+      // succeeds but the `.git` pointer is gone afterwards.
+      mkdirSync(join(root, ".git", "hooks"), { recursive: true });
+      const hook = join(root, ".git", "hooks", "post-checkout");
+      writeFileSync(hook, "#!/bin/sh\nrm -rf .git\n");
+      execFileSync("chmod", ["+x", hook]);
+
+      const projectId = "proj-partial";
+      const phaseId = "07-partial-add";
+      const worktreePath = join(dataDir, "worktrees", projectId, phaseId);
+
+      assert.throws(
+        () =>
+          ensurePhaseWorktree({ projectRoot: root, projectId, phaseId, dataDir }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.match(message, /not a usable git worktree/);
+          assert.match(message, /no \.git worktree pointer/);
+          assert.match(message, /Nothing was deleted or reset/);
+          return true;
+        },
+      );
+
+      // The broken directory is preserved (never auto-repaired / reset).
+      assert.ok(existsSync(worktreePath));
+      assert.equal(existsSync(join(worktreePath, ".git")), false);
+      assert.ok(existsSync(join(worktreePath, "README.md")));
+
+      // A second attempt enters the reuse path and refuses there instead.
+      assert.throws(
+        () =>
+          ensurePhaseWorktree({ projectRoot: root, projectId, phaseId, dataDir }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.match(message, /Refusing to reuse/);
+          assert.match(message, /no \.git worktree pointer/);
+          assert.match(message, /Nothing was deleted or reset/);
+          return true;
+        },
+      );
+      assert.equal(existsSync(join(worktreePath, ".git")), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ensurePhaseWorktree refuses a worktree missing a detected manifest", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-manifest-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-manifest-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      // Keep the manifest out of git so the fresh worktree never gets a copy.
+      writeFileSync(join(root, ".gitignore"), "package.json\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ name: "demo" }, null, 2) + "\n",
+      );
+
+      const projectId = "proj-manifest";
+      const phaseId = "07-manifest-missing";
+      const worktreePath = join(dataDir, "worktrees", projectId, phaseId);
+
+      assert.throws(
+        () =>
+          ensurePhaseWorktree({ projectRoot: root, projectId, phaseId, dataDir }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.match(message, /manifest package\.json/);
+          assert.match(message, /missing from the fresh worktree/);
+          assert.match(message, /Nothing was deleted or reset/);
+          return true;
+        },
+      );
+
+      // The freshly created worktree is left for manual repair, un-reset.
+      assert.ok(existsSync(worktreePath));
+      assert.equal(existsSync(join(worktreePath, "package.json")), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("manifest precondition is root-relative and covers non-node ecosystems", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-manifest-rust-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-manifest-rust-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# rust demo\n");
+      writeFileSync(join(root, "Cargo.toml"), '[package]\nname = "demo"\n');
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+      assert.deepEqual(detectBuildToolchain(root).matched, ["Cargo.toml"]);
+
+      // A committed non-node manifest materializes in the worktree → allowed.
+      const ok = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId: "proj-rust",
+        phaseId: "07-rust-ok",
+        dataDir,
+      });
+      assert.ok(existsSync(join(ok.path, "Cargo.toml")));
+
+      // The same manifest missing from the fresh checkout is refused.
+      const goRoot = mkdtempSync(join(tmpdir(), "slop-wt-manifest-go-"));
+      try {
+        git(goRoot, ["init"]);
+        git(goRoot, ["checkout", "-b", "main"]);
+        writeFileSync(join(goRoot, "README.md"), "# go demo\n");
+        writeFileSync(join(goRoot, ".gitignore"), "go.mod\n");
+        git(goRoot, ["add", "-A"]);
+        git(goRoot, ["commit", "-m", "init"]);
+        writeFileSync(join(goRoot, "go.mod"), "module demo\n");
+
+        assert.throws(
+          () =>
+            ensurePhaseWorktree({
+              projectRoot: goRoot,
+              projectId: "proj-go",
+              phaseId: "07-go-missing",
+              dataDir,
+            }),
+          (error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error);
+            assert.match(message, /manifest go\.mod/);
+            assert.match(message, /Nothing was deleted or reset/);
+            return true;
+          },
+        );
+      } finally {
+        rmSync(goRoot, { recursive: true, force: true });
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
