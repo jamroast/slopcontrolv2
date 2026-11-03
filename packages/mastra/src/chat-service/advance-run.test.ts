@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it } from "../test-api.js";
 import {
   advanceRun,
   formatAdvanceRunResult,
@@ -176,6 +176,31 @@ describe("advanceRun", () => {
       }),
     });
     assert.equal(result.kind, "working");
+  });
+
+  it("interrupted dispatches retry_development and never short-circuits to complete", async () => {
+    let stage = "interrupted";
+    const tools: string[] = [];
+    const result = await advanceRun({
+      runId: "run-interrupted",
+      stageHint: "interrupted",
+      getStage: () => stage,
+      dispatch: async (tool) => {
+        tools.push(tool);
+        if (tool === "retry_development") {
+          // The recovery handler re-stamps developing, then the develop loop
+          // decides complete. This step alone must not complete the phase.
+          stage = "developing";
+          return { text: '{"stage":"developing"}' };
+        }
+        return { text: "unexpected", isError: true };
+      },
+    });
+    assert.deepEqual(tools, ["retry_development"]);
+    assert.equal(result.kind, "working");
+    assert.equal(result.stage, "developing");
+    assert.notEqual(result.stage, "complete");
+    assert.notEqual(result.kind, "complete");
   });
 
   it("stops instead of looping when a gate does not move", async () => {

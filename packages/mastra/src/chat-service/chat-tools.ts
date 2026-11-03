@@ -714,6 +714,8 @@ const CHAT_TOOL_DESCRIPTION: Record<string, string> = {
     "Preferred proceed tool. Requires runId. Confirming it walks the current gate until work is running: in_review → approve review → start_development (or start_design if required). Use this when the operator says go ahead / accept / start development / continue. Never auto-merges. Stay in this chat.",
   submit_review:
     "Approve or request changes on an in_review research/draft. Requires runId and decision (approve | request_changes). For request_changes, feedback is optional — omit it or pass the operator's words (e.g. 'fix automated checks'); SlopControl composes revision brief from get_run phase_validation_issues and diagnosis. Never use retry_draft at in_review. Confirming approve keeps advancing until work runs (same as advance_run).",
+  retry_development:
+    "Re-run development after a failed, blocked, or interrupted run. Requires runId. Permitted from interrupted/blocked/failed — it re-runs the develop loop, and on green checks merges the phase worktree and stamps the phase complete. It is the only recovery verb that can complete an interrupted phase; interrupted itself is never coerced to complete.",
   retry_draft:
     "Re-run PHASE.md draft when stage is failed or interrupted and RESEARCH.md is solid. Requires runId. NOT for in_review — use submit_review(request_changes) to fix PHASE.md validation or content, then approve.",
   rerun_research:

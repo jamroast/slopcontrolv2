@@ -15,6 +15,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import {
+  detectBuildToolchain,
   isDependencyInstallRoot,
   isProductionEnvFile,
   normalizeRelativePath,
@@ -836,6 +837,75 @@ export function ensureGitInitialized(projectRoot: string): void {
 }
 
 /**
+ * Shared refusal vocabulary for unusable phase worktrees. Both the reuse guard
+ * and the fresh-create probe use it so operators see one consistent message.
+ * The preserve clause is the invariant: nothing is deleted or reset here.
+ */
+function worktreeRefusal(
+  verb: "reuse" | "finish",
+  worktreePath: string,
+  detail: string,
+  branch?: string,
+): Error {
+  const onBranch = branch ? ` on ${branch}` : "";
+  return new Error(
+    `Refusing to ${verb} ${worktreePath}: the path is not a usable git worktree${onBranch} (${detail}). ` +
+      `Nothing was deleted or reset — inspect the directory and either repair it ` +
+      `(git worktree add/remove) or move it aside, then retry.`,
+  );
+}
+
+/**
+ * Post-create probe for a freshly `worktree add`-ed checkout. Mirrors the reuse
+ * guard: a partial checkout (directory present, `.git` gone, wrong branch) must
+ * be refused here, before sync/verify/build consumes it. The broken directory
+ * is deliberately left in place so the next attempt enters the reuse path and
+ * refuses with "no .git worktree pointer" instead of silently re-adding.
+ */
+function assertFreshWorktree(worktreePath: string, branch: string): void {
+  const invalid = (detail: string): Error =>
+    worktreeRefusal("finish", worktreePath, detail, branch);
+
+  if (!existsSync(join(worktreePath, ".git"))) {
+    throw invalid("no .git worktree pointer after worktree add");
+  }
+  const head = runGitAllowFail(worktreePath, [
+    "rev-parse",
+    "--abbrev-ref",
+    "HEAD",
+  ]);
+  if (!head.ok) {
+    throw invalid(head.stderr || "git rev-parse failed");
+  }
+  if (head.stdout !== branch) {
+    throw invalid(`fresh worktree is on ${head.stdout}, expected ${branch}`);
+  }
+}
+
+/**
+ * Manifest-driven precondition for finishing a worktree. Uses the project's
+ * detected manifests (`detectBuildToolchain(projectRoot).matched`) and asserts
+ * the worktree copy of each one exists. Root-relative and manifest-driven, so
+ * greenfield repos (empty `matched`) pass and non-node ecosystems are covered —
+ * never an unconditional absolute `package.json` assert.
+ */
+function assertWorktreeManifests(
+  projectRoot: string,
+  worktreePath: string,
+): void {
+  const { matched } = detectBuildToolchain(projectRoot);
+  for (const manifest of matched) {
+    if (!existsSync(join(worktreePath, manifest))) {
+      throw worktreeRefusal(
+        "finish",
+        worktreePath,
+        `manifest ${manifest} detected in ${projectRoot} is missing from the fresh worktree`,
+      );
+    }
+  }
+}
+
+/**
  * (a)/(b) Idempotent handling of an existing phase-worktree path.
  *
  * - A valid worktree already on `branch` is reused untouched: no reset, so
@@ -853,11 +923,7 @@ function reuseOrRefuseExistingPhaseWorktree(
   branch: string,
 ): void {
   const invalid = (detail: string): Error =>
-    new Error(
-      `Refusing to reuse ${worktreePath}: the path already exists but is not a usable git worktree on ${branch} (${detail}). ` +
-        `Nothing was deleted or reset — inspect the directory and either repair it ` +
-        `(git worktree add/remove) or move it aside, then retry.`,
-    );
+    worktreeRefusal("reuse", worktreePath, detail, branch);
 
   if (!existsSync(join(worktreePath, ".git"))) {
     throw invalid("no .git worktree pointer");
@@ -931,6 +997,7 @@ export function ensurePhaseWorktree(opts: {
   }
 
   const finish = (): WorktreeResult => {
+    assertWorktreeManifests(opts.projectRoot, worktreePath);
     const syncedFiles = syncLocalFilesToWorktree({
       projectRoot: opts.projectRoot,
       worktreePath,
@@ -981,6 +1048,7 @@ export function ensurePhaseWorktree(opts: {
     ]);
   }
 
+  assertFreshWorktree(worktreePath, branch);
   return finish();
 }
 
