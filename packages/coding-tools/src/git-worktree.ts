@@ -778,6 +778,40 @@ function assertProjectGitRoot(projectRoot: string): void {
   );
 }
 
+/** Line seeded (append-only) into every project `.gitignore`. */
+const SLOPCONTROL_GITIGNORE_ENTRY = ".slopcontrol/runs/";
+
+/**
+ * Append-only, idempotent `.gitignore` seeder: guarantee `.slopcontrol/runs/`
+ * is ignored so run artefacts are never swept into a commit by `git add -A`
+ * (phase merge) or `git add .` (operator / agent).
+ *
+ * Existing content is preserved byte-for-byte: there is no rewrite, reorder,
+ * or removal of entries. When the entry is already present the file is left
+ * untouched, so re-opening a project never duplicates the line.
+ */
+export function ensureSlopcontrolGitignore(projectRoot: string): void {
+  const path = join(projectRoot, ".gitignore");
+  let body = "";
+  if (existsSync(path)) {
+    try {
+      body = readFileSync(path, "utf-8");
+    } catch {
+      body = "";
+    }
+  }
+  const present = body
+    .split("\n")
+    .some((line) => line.trim() === SLOPCONTROL_GITIGNORE_ENTRY);
+  if (present) return;
+  const next =
+    body.length === 0
+      ? `${SLOPCONTROL_GITIGNORE_ENTRY}\n`
+      : `${body}${body.endsWith("\n") ? "" : "\n"}${SLOPCONTROL_GITIGNORE_ENTRY}\n`;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, next, "utf-8");
+}
+
 /**
  * Ensure the project root is a *dedicated* git repo with at least one commit
  * (needed for worktrees). If the folder only sits inside a parent repo,
@@ -806,7 +840,9 @@ export function ensureGitInitialized(projectRoot: string): void {
   }
 
   // Minimal first commit so worktree add has a start point — pathspec `.`
-  // keeps the add scoped to this repo (never a foreign parent).
+  // keeps the add scoped to this repo (never a foreign parent). Seed the
+  // `.gitignore` first so `.slopcontrol/runs/` is never swept into it.
+  ensureSlopcontrolGitignore(projectRoot);
   try {
     runGit(projectRoot, ["add", "-A", "--", "."]);
   } catch {
@@ -1052,8 +1088,20 @@ export function ensurePhaseWorktree(opts: {
   return finish();
 }
 
-function listUncommitted(cwd: string): string[] {
-  const status = runGitAllowFail(cwd, ["status", "--porcelain"]);
+/**
+ * Untracked paths as reported by `git status --porcelain`.
+ *
+ * `expandUntrackedDirs` lists every untracked file instead of collapsing a
+ * wholly-untracked directory to `dir/` — required when per-path filtering
+ * (isUncommittablePath) has to see inside e.g. an untracked `.slopcontrol/`.
+ */
+function listUncommitted(
+  cwd: string,
+  opts: { expandUntrackedDirs?: boolean } = {},
+): string[] {
+  const args = ["status", "--porcelain"];
+  if (opts.expandUntrackedDirs) args.push("--untracked-files=all");
+  const status = runGitAllowFail(cwd, args);
   if (!status.ok || !status.stdout.trim()) return [];
   return status.stdout
     .split("\n")
@@ -1079,6 +1127,10 @@ function isSlopcontrolPath(p: string): boolean {
 function isUncommittablePath(cwd: string, rel: string): boolean {
   const n = normalizeRelativePath(rel);
   if (!n) return true;
+  // Run artefacts under `.slopcontrol/runs/` are orchestration scratch: they
+  // stay on disk but must never reach a `slop/<phaseId>` commit. The regex
+  // matches the runs dir and descendants, not `.slopcontrol/phases/**`.
+  if (IGNORED_ARTIFACT_RUNS.test(n)) return true;
   if (isDependencyInstallRoot(n)) return true;
   try {
     if (lstatSync(join(cwd, n)).isSymbolicLink()) return true;
@@ -1696,7 +1748,7 @@ export function mergePhaseWorktree(opts: {
     opts.commitMessage?.trim() ||
     `slopcontrol: merge phase ${opts.phaseId}`;
 
-  const dirty = listUncommitted(worktreePath);
+  const dirty = listUncommitted(worktreePath, { expandUntrackedDirs: true });
   const committable = dirty.filter(
     (p) => !isUncommittablePath(worktreePath, p),
   );

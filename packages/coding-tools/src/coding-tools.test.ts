@@ -16,6 +16,7 @@ import { describe, it } from "./test-api.js";
 import {
   checkoutProjectBranch,
   ensureGitInitialized,
+  ensureSlopcontrolGitignore,
   ensurePhaseWorktree,
   getGitToplevel,
   getProjectGitStatus,
@@ -440,6 +441,129 @@ None.
       rmSync(root, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(real, { recursive: true, force: true });
+    }
+  });
+
+  it("mergePhaseWorktree never commits .slopcontrol/runs artefacts but keeps phase docs", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-runs-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-wt-runs-data-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      // Deliberately no `.slopcontrol/runs/` entry: the committable filter
+      // (isUncommittablePath) alone must keep run artefacts out of the commit.
+      writeFileSync(join(root, ".gitignore"), "node_modules/\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+
+      const projectId = "proj-runs";
+      const phaseId = "10-stop-run-artefacts";
+      const wt = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+      });
+
+      // Run artefact created inside the phase worktree — log stays on disk.
+      mkdirSync(join(wt.path, ".slopcontrol", "runs", "run-1"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(wt.path, ".slopcontrol", "runs", "run-1", "log.txt"),
+        "x\n",
+      );
+      // Phase artefacts must stay committable (no over-match from the regex).
+      mkdirSync(join(wt.path, ".slopcontrol", "phases", phaseId), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(wt.path, ".slopcontrol", "phases", phaseId, "PHASE.md"),
+        "# Phase\n",
+      );
+      writeFileSync(join(wt.path, "app.ts"), "export const n = 1;\n");
+
+      const merged = mergePhaseWorktree({
+        projectRoot: root,
+        projectId,
+        phaseId,
+        dataDir,
+        targetBranch: "main",
+        commitMessage: "feat: app",
+      });
+      assert.equal(merged.ok, true, merged.message);
+      assert.ok(existsSync(join(root, "app.ts")));
+
+      const tracked = git(root, ["ls-files", "--", ".slopcontrol"])
+        .split("\n")
+        .filter(Boolean);
+      assert.equal(
+        tracked.filter((f) => f.includes(".slopcontrol/runs")).length,
+        0,
+        `run artefacts must not be committed: ${tracked.join(", ")}`,
+      );
+      assert.ok(
+        tracked.includes(`.slopcontrol/phases/${phaseId}/PHASE.md`),
+        `phase doc must stay committable: ${tracked.join(", ")}`,
+      );
+      // Log writing is unchanged: the artefact is still on disk in the worktree.
+      assert.ok(
+        existsSync(
+          join(wt.path, ".slopcontrol", "runs", "run-1", "log.txt"),
+        ),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ensureGitInitialized seeds .slopcontrol/runs/ into .gitignore append-only and idempotently", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-gitignore-"));
+    const emptyRoot = mkdtempSync(join(tmpdir(), "slop-wt-gitignore-empty-"));
+    try {
+      writeFileSync(join(root, ".gitignore"), "node_modules/\ndist/");
+      mkdirSync(join(root, ".slopcontrol", "runs", "run-1"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(root, ".slopcontrol", "runs", "run-1", "log.txt"),
+        "x\n",
+      );
+
+      ensureGitInitialized(root);
+
+      const expected = "node_modules/\ndist/\n.slopcontrol/runs/\n";
+      assert.equal(readFileSync(join(root, ".gitignore"), "utf-8"), expected);
+      // Greenfield first commit must not sweep the run artefacts in.
+      assert.equal(git(root, ["ls-files", "--", ".slopcontrol"]), "");
+
+      // Idempotent across re-open (helper re-run + ensureGitInitialized).
+      ensureSlopcontrolGitignore(root);
+      ensureGitInitialized(root);
+      assert.equal(readFileSync(join(root, ".gitignore"), "utf-8"), expected);
+      assert.equal(
+        readFileSync(join(root, ".gitignore"), "utf-8")
+          .split("\n")
+          .filter((line) => line === ".slopcontrol/runs/").length,
+        1,
+      );
+
+      // Absent .gitignore: created with exactly the seeded entry.
+      ensureSlopcontrolGitignore(emptyRoot);
+      assert.equal(
+        readFileSync(join(emptyRoot, ".gitignore"), "utf-8"),
+        ".slopcontrol/runs/\n",
+      );
+      ensureSlopcontrolGitignore(emptyRoot);
+      assert.equal(
+        readFileSync(join(emptyRoot, ".gitignore"), "utf-8"),
+        ".slopcontrol/runs/\n",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(emptyRoot, { recursive: true, force: true });
     }
   });
 
