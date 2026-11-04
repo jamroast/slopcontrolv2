@@ -778,6 +778,21 @@ const RESEARCH_NOTE_OVERRIDE_RE =
 const SUPERSEDED_VALUE_RE =
   /\b(?:supersed(?:e|ed|es)|deprecated|stale|no longer (?:valid|correct|supported|used)|instead of|rather than|replaced (?:by|with)|do not (?:use|reproduce|re-?assert|keep|write)|must not (?:use|reproduce|keep|write))\b/i;
 
+/** Gap wording that marks a cited file as fabricated / missing on disk. */
+const FABRICATED_FILE_RE =
+  /\b(?:does not exist|no such file|verified absent|fabricated)\b/i;
+
+/**
+ * Assignment prefix before a quoted literal, e.g. `aud = "jamroast"`. The
+ * captured name is used verbatim as the RESEARCH.md lookup key — the value is
+ * never inferred from free text.
+ */
+const PREFIXED_ASSIGNMENT_RE =
+  /([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*=\s*(?:`([^`]+)`|"([^"]+)"|'([^']+)')/g;
+
+/** Fixed correction carried for a fabricated / missing-file gap. */
+const MISSING_FILE_CORRECTION = "does not exist — use <real file>";
+
 /** Backticked / double-quoted values named inside a gap line. */
 function quotedValues(text: string): string[] {
   const out: string[] = [];
@@ -786,6 +801,51 @@ function quotedValues(text: string): string[] {
     if (value) out.push(value);
   }
   return out;
+}
+
+/** `NAME = "literal"` pairs named inside a gap line (prefix stripped). */
+function prefixedAssignments(text: string): Array<{ name: string; value: string }> {
+  const out: Array<{ name: string; value: string }> = [];
+  for (const match of text.matchAll(PREFIXED_ASSIGNMENT_RE)) {
+    const name = (match[1] ?? "").trim();
+    const value = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+    if (name && value) out.push({ name, value });
+  }
+  return out;
+}
+
+/** True when the quoted value is itself an `NAME = "literal"` assignment. */
+function isPrefixedAssignment(value: string): boolean {
+  return [...value.matchAll(PREFIXED_ASSIGNMENT_RE)].length > 0;
+}
+
+/** True when a quoted value reads like a repo file path rather than a value. */
+function looksLikeFilePath(value: string): boolean {
+  return /[/\\]/.test(value) || /\.[A-Za-z0-9]{1,8}$/.test(value);
+}
+
+/**
+ * Deterministic RESEARCH.md resolver: the exact `NAME=value` / `NAME="value"`
+ * line keyed to the assignment name (never free-text, never an LLM call).
+ * Returns `undefined` when RESEARCH.md does not state the assignment.
+ */
+function researchAssignmentValue(
+  researchBody: string | undefined,
+  name: string,
+): string | undefined {
+  const body = researchBody ?? "";
+  if (!body.trim() || !name) return undefined;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const line = new RegExp(
+    "^[ \\t]*(?:[-*+]\\s+)?`?" +
+      escaped +
+      "[ \\t]*=[ \\t]*(?:`([^`\\n]+)`|\"([^\"\\n]+)\"|'([^'\\n]+)'|([^\\s#`]+))",
+    "m",
+  );
+  const match = line.exec(body);
+  if (!match) return undefined;
+  const value = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim();
+  return value || undefined;
 }
 
 /**
@@ -797,9 +857,16 @@ function quotedValues(text: string): string[] {
  *  - `researchNote` on the Change Intent, written by
  *    `reconcileChangeIntentFromResearch` from the intent-vs-research conflict
  *    classifier.
- *  - Prior diagnosis draft-gate gaps that name a superseded value, seeded only
- *    while the stored `researchHash` still matches the current RESEARCH.md (a
- *    regenerated research doc invalidates the facts it talked about).
+ *  - Prior diagnosis draft-gate gaps (or the CURRENT in-loop verdict, passed as
+ *    `currentDraftIssues`) that name a superseded value or a fabricated file,
+ *    seeded only while the stored `researchHash` still matches the current
+ *    RESEARCH.md (a regenerated research doc invalidates the facts it talked
+ *    about). Replacement values are resolved from the current `researchBody`
+ *    by exact assignment line — deterministic extraction, no generator call.
+ *
+ * The diagnosis leg is null-safe: `diagnosis` may be `null` (the self-heal loop
+ * deletes the phase diagnosis and re-seeds from the current verdict only), in
+ * which case `currentDraftIssues` + `researchBody` are still processed.
  *
  * Resolved-gap discipline: the persisted `draftIssues`/`latestDraftIssues`
  * ledger already had the judge-verified `resolvedGaps` subtracted (see
@@ -825,6 +892,12 @@ export function correctedFactsFromDiagnosis(opts: {
   currentDraftIssues?: string[];
   /** SHA-256 hex of the CURRENT RESEARCH.md body. */
   researchHash?: string;
+  /**
+   * The CURRENT RESEARCH.md body, used to resolve authoritative replacement
+   * values by exact assignment line. Optional — callers without a body simply
+   * emit facts without corrections.
+   */
+  researchBody?: string;
 }): CorrectedFact[] {
   const facts: CorrectedFact[] = [];
   const seen = new Set<string>();
@@ -846,28 +919,62 @@ export function correctedFactsFromDiagnosis(opts: {
     }
   }
 
-  // 2. Prior draft-gate gaps that name a superseded value.
+  // 2. Prior / in-loop draft-gate gaps that name a superseded value or a
+  //    fabricated file. The diagnosis is optional: the self-heal loop passes
+  //    `diagnosis: null` + `currentDraftIssues`, and those gaps must still be
+  //    extracted.
   const diagnosis = opts.diagnosis;
-  if (!diagnosis) return facts;
-  // Stale research invalidates the facts a diagnosis talked about.
+  // Stale research invalidates the facts a diagnosis talked about. Without a
+  // prior diagnosis there is no stored hash to compare — correct, because the
+  // loop deletes the phase diagnosis and re-seeds from the current verdict.
   if (
     opts.researchHash &&
-    diagnosis.researchHash &&
+    diagnosis?.researchHash &&
     opts.researchHash !== diagnosis.researchHash
   ) {
     return facts;
   }
   const sourceGaps = (opts.currentDraftIssues ??
-    (diagnosis.latestDraftIssues?.length
-      ? diagnosis.latestDraftIssues
-      : diagnosis.draftIssues?.length
-        ? diagnosis.draftIssues
-        : (diagnosis.issues ?? [])))
+    (diagnosis
+      ? diagnosis.latestDraftIssues?.length
+        ? diagnosis.latestDraftIssues
+        : diagnosis.draftIssues?.length
+          ? diagnosis.draftIssues
+          : (diagnosis.issues ?? [])
+      : []))
     .map((gap) => gap.trim())
     .filter(Boolean);
   for (const gap of sourceGaps) {
+    // 2a. Fabricated / missing file: fixed correction template, no scraping.
+    if (FABRICATED_FILE_RE.test(gap)) {
+      const cited = quotedValues(gap);
+      const path =
+        cited.find((value) => looksLikeFilePath(value)) ??
+        cited.find((value) => !/\s/.test(value));
+      if (path) {
+        add({ rejected: path, correction: MISSING_FILE_CORRECTION });
+        continue;
+      }
+    }
     if (!SUPERSEDED_VALUE_RE.test(gap)) continue;
+    // 2b. `NAME = "literal"` — emit the bare value, resolve the replacement
+    //     from the current RESEARCH.md by exact assignment line.
+    const prefixed = prefixedAssignments(gap);
+    const handled = new Set<string>();
+    for (const assignment of prefixed) {
+      handled.add(assignment.value);
+      const correction = researchAssignmentValue(
+        opts.researchBody,
+        assignment.name,
+      );
+      add({
+        rejected: assignment.value,
+        ...(correction ? { correction } : {}),
+      });
+    }
+    // 2c. Any other superseded value named in the gap.
     for (const value of quotedValues(gap)) {
+      if (handled.has(value) || isPrefixedAssignment(value)) continue;
       add({ rejected: value });
     }
   }
