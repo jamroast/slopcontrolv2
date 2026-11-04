@@ -3,7 +3,7 @@ import "./load-env.js";
 import { existsSync, readFileSync, readdirSync, rmSync, openSync, readSync, closeSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import cors from "cors";
-import express from "express";
+import express, { type Express } from "express";
 import {
   readPhaseDoc,
   extractPhaseSuccessCriteria,
@@ -244,7 +244,13 @@ import { startChatConversationWatcher } from "./chat-conversation-watcher.js";
 import { dispatchSlopcontrolTool } from "./mcp-tools.js";
 
 const PORT = Number(process.env.SLOPCONTROL_PORT ?? 3020);
-const app = express();
+/**
+ * Bind the port by default. Tests set SLOPCONTROL_NO_LISTEN=1 and import the
+ * real app so route behaviour is exercised against production code rather than
+ * a stubbed harness.
+ */
+const shouldListen = process.env.SLOPCONTROL_NO_LISTEN !== "1";
+const app: Express = express();
 const store = createStore();
 const activeRuns = new Set<string>();
 const abortControllers = new Map<string, AbortController>();
@@ -3800,6 +3806,14 @@ app.post(
       return;
     }
     try {
+      // BD-PLANLOOP-DISCARD-ABORT: abort-then-discard. A still-running
+      // plan_loop turn must be stopped *before* the version is invalidated so
+      // a late generation result can never resurrect a discarded version, and
+      // the caller learns unambiguously that the turn was cancelled.
+      const running = liveTurns.getActive("plan_loop", meta.id);
+      const stopped = running
+        ? liveTurns.stop("plan_loop", meta.id, "discarded")
+        : undefined;
       const next = invalidatePlanLoopVersion({
         projectRoot: project.rootPath,
         loopId: meta.id,
@@ -3813,6 +3827,11 @@ app.post(
         loop: next,
         loopId: next.id,
         versions: buildPlanLoopVersionTree(project.rootPath, meta.id),
+        // Distinguishable-shape contract: `liveTurn` appears only when this
+        // discard actually cancelled a running turn.
+        ...(stopped
+          ? { liveTurn: liveTurns.snapshot(stopped.turnId) }
+          : {}),
       });
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
@@ -9345,7 +9364,8 @@ registerMarketingLoopRoutes(app, {
   updatePhaseStatus,
 });
 
-app.listen(PORT, () => {
+if (shouldListen) {
+  app.listen(PORT, () => {
   // Bound the event log before anything replays from it
   try {
     if (runStageBroker.compact()) {
@@ -9446,4 +9466,7 @@ app.listen(PORT, () => {
         error: err instanceof Error ? err.message : String(err),
       });
     });
-});
+  });
+}
+
+export { app, store };
