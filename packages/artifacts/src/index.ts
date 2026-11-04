@@ -1319,6 +1319,10 @@ export {
   mergePlanningIssueLedger,
   normalizeGap,
   sha256Hex,
+  draftIssuesFingerprint,
+  decideDraftRetryGate,
+  DRAFT_RETRY_FINGERPRINT_LIMIT,
+  type DraftRetryGateDecision,
   type PlanningIssueLedger,
 } from "./diagnosis.js";
 
@@ -1601,15 +1605,25 @@ export function writeDiagnosis(
     phaseId: phaseId ?? diagnosis.phaseId,
     updatedAt: new Date().toISOString(),
   };
-  writeFileSync(path, `${JSON.stringify(payload, null, 2)}\n`, "utf-8");
-  if (phaseId) {
-    mkdirSync(phaseDir(projectRoot, phaseId), { recursive: true });
-    writeFileSync(
-      phaseDiagnosisPath(projectRoot, phaseId),
-      `${JSON.stringify(payload, null, 2)}\n`,
-      "utf-8",
-    );
+  // The draft-gate retry state (fingerprint + count) is PHASE-durable state:
+  // the run copy is rewritten by every diagnosis on that run, so carrying it
+  // there would let a new run reset the circuit breaker for the same phase.
+  if (!phaseId) {
+    writeFileSync(path, `${JSON.stringify(payload, null, 2)}\n`, "utf-8");
+    return path;
   }
+  const {
+    retryFingerprint: _phaseOnlyFingerprint,
+    retryCount: _phaseOnlyCount,
+    ...runOnly
+  } = payload;
+  writeFileSync(path, `${JSON.stringify(runOnly, null, 2)}\n`, "utf-8");
+  mkdirSync(phaseDir(projectRoot, phaseId), { recursive: true });
+  writeFileSync(
+    phaseDiagnosisPath(projectRoot, phaseId),
+    `${JSON.stringify(payload, null, 2)}\n`,
+    "utf-8",
+  );
   return path;
 }
 
@@ -1620,8 +1634,9 @@ export function writeDiagnosis(
  * (verify/develop failures) re-stamp the prior ledger verbatim so the budget +
  * open issues survive. A "Phase complete" stub intentionally drops the ledger.
  *
- * The phase copy is the durable state; the run copy is rewritten by every
- * diagnosis on that run, so the ledger lives on the phase copy.
+ * The ledger (and the draft-gate retry fingerprint alongside it) is durable on
+ * the phase copy, never the run copy — stated verbatim so it cannot drift:
+ * "The phase copy is the durable state; the run copy is rewritten by every diagnosis on that run, so the ledger lives on the phase copy."
  */
 export function writeDiagnosisWithLedger(
   projectRoot: string,
@@ -1640,6 +1655,11 @@ export function writeDiagnosisWithLedger(
     (diagnosis.tags ?? []).includes("planning") ||
     /^planning[-:]/.test(diagnosis.fingerprint ?? "");
   let merged = diagnosis;
+  if (!isCompleteStub && !prior && diagnosis.retryFingerprint) {
+    // First rejection recorded for this phase: the breaker starts at zero
+    // retries spent (mirrors buildPlanningFailureDiagnosis).
+    merged = { ...diagnosis, retryCount: diagnosis.retryCount ?? 0 };
+  }
   if (!isCompleteStub && prior) {
     const ledgerFields = {
       openIssues: prior.openIssues ?? [],
@@ -1649,6 +1669,8 @@ export function writeDiagnosisWithLedger(
       latestDraftIssues: prior.latestDraftIssues ?? [],
       researchReruns: prior.researchReruns,
       researchHash: prior.researchHash,
+      retryFingerprint: prior.retryFingerprint,
+      retryCount: prior.retryCount,
     };
     if (isPlanning) {
       // Ledger-aware writers (recoverableDraftFail) pass the ALREADY-merged,
@@ -1675,6 +1697,18 @@ export function writeDiagnosisWithLedger(
         researchReruns:
           diagnosis.researchReruns ?? ledgerFields.researchReruns,
         researchHash: diagnosis.researchHash ?? ledgerFields.researchHash,
+        // Draft-gate circuit breaker: an absent fingerprint means the writer
+        // knows nothing about it (carry forward). A NEW rejection set resets
+        // the counter — otherwise the stale count would block a genuinely
+        // different fault on its first retry.
+        retryFingerprint:
+          diagnosis.retryFingerprint ?? ledgerFields.retryFingerprint,
+        retryCount:
+          diagnosis.retryFingerprint === undefined
+            ? ledgerFields.retryCount
+            : ledgerFields.retryFingerprint === diagnosis.retryFingerprint
+              ? (ledgerFields.retryCount ?? 0)
+              : 0,
       };
     } else {
       // Non-planning diagnosis: carry the ledger forward untouched.
@@ -1700,6 +1734,12 @@ export function writeDiagnosisWithLedger(
           : {}),
         ...(ledgerFields.researchHash
           ? { researchHash: ledgerFields.researchHash }
+          : {}),
+        ...(ledgerFields.retryFingerprint
+          ? { retryFingerprint: ledgerFields.retryFingerprint }
+          : {}),
+        ...(typeof ledgerFields.retryCount === "number"
+          ? { retryCount: ledgerFields.retryCount }
           : {}),
       };
     }
@@ -1731,6 +1771,49 @@ export function resetPhaseResearchReruns(
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Persist one draft-retry attempt on the PHASE diagnosis copy (the durable
+ * ledger) — the run-dir copy is rewritten by every diagnosis on that run, so
+ * the circuit breaker state lives on the phase copy exactly like the planning
+ * ledger and the research-rerun budget.
+ *
+ * A distinct rejection fingerprint resets the counter (a genuinely different
+ * fault gets a fresh budget). `resetBreaker` is the operator-informed retry
+ * after `blocked`: an explicit decision against a surfaced diagnosis clears
+ * the breaker so `retry_draft` is never permanently disabled.
+ *
+ * Returns the state that was persisted, or null when the phase has no
+ * diagnosis (nothing to attach a breaker to).
+ */
+export function recordPhaseDraftRetryAttempt(
+  projectRoot: string,
+  phaseId: string,
+  retryFingerprint: string,
+  opts?: { resetBreaker?: boolean },
+): { retryFingerprint: string; retryCount: number } | null {
+  if (!retryFingerprint) return null;
+  const path = phaseDiagnosisPath(projectRoot, phaseId);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as PersistedDiagnosis;
+    const sameRejection =
+      !opts?.resetBreaker && parsed.retryFingerprint === retryFingerprint;
+    const retryCount = sameRejection ? (parsed.retryCount ?? 0) + 1 : 1;
+    writeFileSync(
+      path,
+      `${JSON.stringify(
+        { ...parsed, retryFingerprint, retryCount },
+        null,
+        2,
+      )}\n`,
+      "utf-8",
+    );
+    return { retryFingerprint, retryCount };
+  } catch {
+    return null;
   }
 }
 
@@ -1770,6 +1853,12 @@ export function buildPlanningFailureDiagnosis(opts: {
   researchReruns?: number;
   /** SHA-256 hex of the RESEARCH.md body at diagnosis time. */
   researchHash?: string;
+  /**
+   * Normalized fingerprint of the draft-gate rejection set (see
+   * `draftIssuesFingerprint`). Persisted as `retryFingerprint` on the PHASE
+   * ledger so the next retry can tell "same rejection" from "new fault".
+   */
+  draftIssuesFingerprint?: string;
 }): PersistedDiagnosis {
   const detail = (opts.detail ?? "").trim() || "(no detail)";
   const kind =
@@ -1859,6 +1948,9 @@ export function buildPlanningFailureDiagnosis(opts: {
       ? { researchReruns: opts.researchReruns }
       : {}),
     ...(opts.researchHash ? { researchHash: opts.researchHash } : {}),
+    ...(opts.draftIssuesFingerprint
+      ? { retryFingerprint: opts.draftIssuesFingerprint, retryCount: 0 }
+      : {}),
     fingerprint: `planning-${kind}-${fingerprint}`,
     codingAgentShouldFix: true,
     tags: [

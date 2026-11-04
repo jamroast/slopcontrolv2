@@ -17,6 +17,12 @@ import {
   PlanningJudgeInfraError,
   isPlanningJudgeParseFailure,
   phaseQualityRetryPrompt,
+  formatPriorDraftFeedbackBlock,
+  formatCorrectedFactsBlock,
+  correctedFactsFromDiagnosis,
+  mergeCorrectedFacts,
+  PRIOR_DRAFT_FEEDBACK_TITLE,
+  type CorrectedFact,
   brokenOutputReason,
   runBoundedCriticLoop,
   resolvePlanningBudget,
@@ -921,5 +927,119 @@ describe("PlanningBudget", () => {
       planningBudgetExhaustedDetail({ knob: "leg-retries", budget, phaseId: "01-x" }),
       /exhausted 2 leg-repair retries/,
     );
+  });
+});
+
+describe("corrected facts (superseded values seeded into re-drafts)", () => {
+  const researchNote =
+    'Research overrides intent wording "--packages=external" — use targeted externals — implement per RESEARCH.md, not the original phrasing ' +
+    'Research overrides intent wording "--bundle" — implement per RESEARCH.md, not the original phrasing';
+
+  it("seeds research-backed corrections from the Change Intent researchNote", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: null,
+      researchNote,
+    });
+    assert.deepEqual(facts, [
+      { rejected: "--packages=external", correction: "use targeted externals" },
+      { rejected: "--bundle" },
+    ]);
+  });
+
+  it("seeds superseded values from the prior diagnosis gaps (researchHash match)", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        latestDraftIssues: [
+          "Check 2 greps `--packages=external`, which RESEARCH supersedes with targeted externals",
+          "Scope is missing the migration bullet",
+        ],
+        researchHash: "abc123",
+      },
+      researchHash: "abc123",
+    });
+    assert.deepEqual(facts, [{ rejected: "--packages=external" }]);
+  });
+
+  it("skips diagnosis-derived facts when RESEARCH.md was regenerated", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        latestDraftIssues: [
+          "Check 2 greps `--packages=external`, which RESEARCH supersedes with targeted externals",
+        ],
+        researchHash: "old-hash",
+      },
+      researchHash: "new-hash",
+      researchNote: 'Research overrides intent wording "--bundle" — implement per RESEARCH.md, not the original phrasing',
+    });
+    // The stale diagnosis is ignored, the (current) researchNote is not.
+    assert.deepEqual(facts, [{ rejected: "--bundle" }]);
+  });
+
+  it("prefers the CURRENT verdict set over the cumulative ledger", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        draftIssues: [
+          "Check 9 greps `legacy-flag`, which RESEARCH deprecated",
+        ],
+        latestDraftIssues: [
+          "Check 9 greps `legacy-flag`, which RESEARCH deprecated",
+        ],
+      },
+      currentDraftIssues: [],
+    });
+    assert.deepEqual(facts, []);
+  });
+
+  it("merges lists without duplicating a rejected value", () => {
+    const merged = mergeCorrectedFacts(
+      [{ rejected: "--bundle" }],
+      [{ rejected: " --BUNDLE " }, { rejected: "--bundle", correction: "use esbuild" }],
+      [{ rejected: "--packages=external", correction: "use targeted externals" }],
+    );
+    assert.deepEqual(merged, [
+      { rejected: "--bundle", correction: "use esbuild" },
+      { rejected: "--packages=external", correction: "use targeted externals" },
+    ]);
+  });
+
+  it("renders nothing when there are no facts", () => {
+    assert.equal(formatCorrectedFactsBlock([]), "");
+    assert.equal(formatPriorDraftFeedbackBlock([]), "");
+    assert.equal(formatPriorDraftFeedbackBlock(["gap"], []), formatPriorDraftFeedbackBlock(["gap"]));
+  });
+
+  it("renders the corrected-facts block into the prior-feedback + retry prompts", () => {
+    const facts: CorrectedFact[] = [
+      { rejected: "--packages=external", correction: "use targeted externals" },
+    ];
+    const block = formatCorrectedFactsBlock(facts);
+    assert.match(block, /## Corrected facts/);
+    assert.match(block, /`--packages=external`/);
+    assert.match(block, /`use targeted externals`/);
+
+    const feedback = formatPriorDraftFeedbackBlock(["gap one"], facts);
+    assert.ok(feedback.startsWith(PRIOR_DRAFT_FEEDBACK_TITLE));
+    assert.ok(feedback.includes("gap one"));
+    assert.ok(feedback.includes(block));
+
+    const prompt = phaseQualityRetryPrompt({
+      canonicalPath: "/tmp/PHASE.md",
+      intentBlock: "INTENT",
+      description: "desc",
+      research: "RESEARCH",
+      judgeFeedback: "FEEDBACK",
+      correctedFacts: facts,
+    });
+    assert.ok(prompt.includes("FEEDBACK"));
+    assert.ok(prompt.includes(block));
+    // Layout with no facts is unchanged (no stray blank-line drift).
+    const plain = phaseQualityRetryPrompt({
+      canonicalPath: "/tmp/PHASE.md",
+      intentBlock: "INTENT",
+      description: "desc",
+      research: "RESEARCH",
+      judgeFeedback: "FEEDBACK",
+    });
+    assert.ok(plain.includes("FEEDBACK\n\nRewrite the FULL PHASE.md"));
   });
 });

@@ -209,10 +209,17 @@ export function phaseQualityRetryPrompt(opts: {
   judgeFeedback: string;
   /** Toolchain-rendered checks contract (defaults to the node-default rules). */
   checkRules?: string;
+  /**
+   * Values the operator's own research / a prior rejection already superseded.
+   * Rendered so the re-draft stops reproducing the stale values the judge keeps
+   * flagging.
+   */
+  correctedFacts?: CorrectedFact[];
 }): string {
+  const corrected = formatCorrectedFactsBlock(opts.correctedFacts ?? []);
   return `Your previous PHASE.md failed the quality judge.
 ${opts.judgeFeedback}
-
+${corrected}
 Rewrite the FULL PHASE.md starting with \`# Phase …\` — output ONLY the markdown document.
 If you use write_file, path must be exactly: ${opts.canonicalPath}
 Required sections: ## Scope, ## File Changes, ## Success Criteria, ## Automated Checks (bash fence), ## Blueprint Deltas.
@@ -751,14 +758,172 @@ export async function runBoundedCriticLoop<V extends CriticLoopVerdict>(opts: {
 export const PRIOR_DRAFT_FEEDBACK_TITLE =
   "Prior PHASE.md draft was rejected by the quality judge — address every gap below in the rewritten draft";
 
+/** A research-backed correction carried into re-draft prompts. */
+export type CorrectedFact = {
+  /** Superseded wording/value the rejections flagged — never reproduce it. */
+  rejected: string;
+  /** Research-backed replacement value, when the source states one. */
+  correction?: string;
+};
+
+/**
+ * Shape of the Change Intent `researchNote` entries written by
+ * `reconcileChangeIntentFromResearch` (the intent-vs-research conflict
+ * classifier already judged these corrections — this is extraction only).
+ */
+const RESEARCH_NOTE_OVERRIDE_RE =
+  /Research overrides intent wording "([^"]+)"(?:\s+—\s+([^—]+?))?\s+—\s+implement per RESEARCH\.md, not the original phrasing/g;
+
+/** Gap wording that marks a value as stale/superseded rather than merely wrong. */
+const SUPERSEDED_VALUE_RE =
+  /\b(?:supersed(?:e|ed|es)|deprecated|stale|no longer (?:valid|correct|supported|used)|instead of|rather than|replaced (?:by|with)|do not (?:use|reproduce|re-?assert|keep|write)|must not (?:use|reproduce|keep|write))\b/i;
+
+/** Backticked / double-quoted values named inside a gap line. */
+function quotedValues(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/`([^`]+)`|"([^"]+)"/g)) {
+    const value = (match[1] ?? match[2] ?? "").trim();
+    if (value) out.push(value);
+  }
+  return out;
+}
+
+/**
+ * Corrected facts for re-draft prompts: values the operator's own research or
+ * a previous draft-gate rejection already superseded.
+ *
+ * Both sources are already LLM-classified upstream — this helper is structural
+ * extraction, never a fresh generator call:
+ *  - `researchNote` on the Change Intent, written by
+ *    `reconcileChangeIntentFromResearch` from the intent-vs-research conflict
+ *    classifier.
+ *  - Prior diagnosis draft-gate gaps that name a superseded value, seeded only
+ *    while the stored `researchHash` still matches the current RESEARCH.md (a
+ *    regenerated research doc invalidates the facts it talked about).
+ *
+ * Resolved-gap discipline: the persisted `draftIssues`/`latestDraftIssues`
+ * ledger already had the judge-verified `resolvedGaps` subtracted (see
+ * `mergePlanningIssueLedger`), so a corrected fact derived from it can never
+ * re-assert a resolved gap.
+ */
+export function correctedFactsFromDiagnosis(opts: {
+  diagnosis: {
+    title?: string;
+    tags?: string[];
+    issues?: string[];
+    draftIssues?: string[];
+    latestDraftIssues?: string[];
+    researchHash?: string;
+  } | null;
+  /** Change Intent researchNote (research-backed corrections). */
+  researchNote?: string;
+  /**
+   * The CURRENT draft-gate rejection set (may be empty). When provided it wins
+   * over the diagnosis arrays — the in-loop verdict is more actionable than
+   * the cumulative ledger.
+   */
+  currentDraftIssues?: string[];
+  /** SHA-256 hex of the CURRENT RESEARCH.md body. */
+  researchHash?: string;
+}): CorrectedFact[] {
+  const facts: CorrectedFact[] = [];
+  const seen = new Set<string>();
+  const add = (fact: CorrectedFact) => {
+    const key = normalizeGap(fact.rejected);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    facts.push(fact);
+  };
+
+  // 1. Change Intent researchNote — research overrides the original wording.
+  const note = (opts.researchNote ?? "").trim();
+  if (note) {
+    for (const match of note.matchAll(RESEARCH_NOTE_OVERRIDE_RE)) {
+      const rejected = (match[1] ?? "").trim();
+      if (!rejected) continue;
+      const correction = (match[2] ?? "").trim();
+      add({ rejected, ...(correction ? { correction } : {}) });
+    }
+  }
+
+  // 2. Prior draft-gate gaps that name a superseded value.
+  const diagnosis = opts.diagnosis;
+  if (!diagnosis) return facts;
+  // Stale research invalidates the facts a diagnosis talked about.
+  if (
+    opts.researchHash &&
+    diagnosis.researchHash &&
+    opts.researchHash !== diagnosis.researchHash
+  ) {
+    return facts;
+  }
+  const sourceGaps = (opts.currentDraftIssues ??
+    (diagnosis.latestDraftIssues?.length
+      ? diagnosis.latestDraftIssues
+      : diagnosis.draftIssues?.length
+        ? diagnosis.draftIssues
+        : (diagnosis.issues ?? [])))
+    .map((gap) => gap.trim())
+    .filter(Boolean);
+  for (const gap of sourceGaps) {
+    if (!SUPERSEDED_VALUE_RE.test(gap)) continue;
+    for (const value of quotedValues(gap)) {
+      add({ rejected: value });
+    }
+  }
+  return facts;
+}
+
+/** Render corrected facts for a re-draft / quality-retry prompt. */
+export function formatCorrectedFactsBlock(facts: CorrectedFact[]): string {
+  if (facts.length === 0) return "";
+  const lines = facts.map((fact) =>
+    fact.correction
+      ? `- Do not reproduce \`${fact.rejected}\` — the research-backed value is \`${fact.correction}\`.`
+      : `- Do not reproduce \`${fact.rejected}\` — a prior gate rejection flagged it as superseded; verify the current value in RESEARCH.md / the target file before asserting it.`,
+  );
+  return `## Corrected facts (already resolved upstream — do not reproduce the superseded values)\n${lines.join("\n")}\n`;
+}
+
+/**
+ * Union corrected-fact lists (first-seen order, dedupe on the normalized
+ * rejected value). Later sources may carry a correction the earlier one lacked
+ * — the correction is preserved in that case.
+ */
+export function mergeCorrectedFacts(
+  ...lists: CorrectedFact[][]
+): CorrectedFact[] {
+  const merged = new Map<string, CorrectedFact>();
+  for (const list of lists) {
+    for (const fact of list) {
+      const key = normalizeGap(fact.rejected);
+      if (!key) continue;
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { ...fact });
+        continue;
+      }
+      if (!existing.correction && fact.correction) {
+        merged.set(key, { ...existing, correction: fact.correction });
+      }
+    }
+  }
+  return [...merged.values()];
+}
+
 /**
  * The exact block `draftPhase` injects into the draft prompt when a retry or a
  * self-heal round carries prior judge gaps. Empty string when there are none.
  */
-export function formatPriorDraftFeedbackBlock(issues: string[]): string {
-  if (issues.length === 0) return "";
+export function formatPriorDraftFeedbackBlock(
+  issues: string[],
+  correctedFacts: CorrectedFact[] = [],
+): string {
+  const corrected = formatCorrectedFactsBlock(correctedFacts);
+  if (issues.length === 0) return corrected;
+  const correctedSection = corrected ? `\n${corrected}` : "";
   return `${formatJudgeFeedbackBlock({
     title: PRIOR_DRAFT_FEEDBACK_TITLE,
     gaps: issues,
-  })}\nHow to address them: fix the cause, not the wording. For an ungrounded-token gap (a check greps a string RESEARCH never quoted), re-scope the check to tokens quoted in RESEARCH's \`## Check targets (verified)\`, or verify the exact string against the target file with read_file before asserting it — never re-assert the flagged token unchanged.\n`;
+  })}\nHow to address them: fix the cause, not the wording. For an ungrounded-token gap (a check greps a string RESEARCH never quoted), re-scope the check to tokens quoted in RESEARCH's \`## Check targets (verified)\`, or verify the exact string against the target file with read_file before asserting it — never re-assert the flagged token unchanged.\n${correctedSection}`;
 }
