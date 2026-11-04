@@ -293,6 +293,7 @@ import {
 import { attemptDevelopPhaseChecksSelfHeal } from "./develop-phase-self-heal.js";
 import {
   ensureGitInitialized,
+  ensureSlopcontrolGitignore,
   ensurePhaseWorktree,
   getCodingTool,
   getCodingToolForProject,
@@ -3147,6 +3148,9 @@ Output the FULL corrected BLUEPRINT starting with # Blueprint. End with BLUEPRIN
     const { project, forceRefresh } = input;
     const intent = input.intent?.trim() ?? "";
     ensureSlopcontrolDir(project.rootPath);
+    // Keep run artefacts on disk only: seeded before any `git add` on the
+    // greenfield first commit and on every open of an existing repo.
+    ensureSlopcontrolGitignore(project.rootPath);
     const harness = scaffoldLlmTestHarness(project.rootPath);
     if (harness.written.length > 0) {
       slog.info("open_project", "scaffolded LLM test harness", {
@@ -3372,6 +3376,7 @@ ${blueprintContractPromptBlock()}`;
     });
 
     ensureSlopcontrolDir(project.rootPath);
+    ensureSlopcontrolGitignore(project.rootPath);
     const reset = resetProjectToPhaseZero(project.rootPath);
     slog.info("reinit_project", "archived prior planning", {
       projectId: project.id,

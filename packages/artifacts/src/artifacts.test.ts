@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   allocatePhaseId,
+  appendRunLog,
   applyProposedRoadmap,
   archiveBlueprint,
   bootstrapFromResearch,
@@ -63,6 +64,24 @@ import {
 } from "./index.js";
 
 describe("@slopcontrol/artifacts", () => {
+  it("appendRunLog still writes run logs to disk under .slopcontrol/runs", () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), "slop-runlog-"));
+    try {
+      appendRunLog(projectRoot, "run-1", "x");
+      const path = join(
+        projectRoot,
+        ".slopcontrol",
+        "runs",
+        "run-1",
+        "log.txt",
+      );
+      assert.ok(existsSync(path), "run log must still be written to disk");
+      assert.equal(readFileSync(path, "utf-8"), "x\n");
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("creates ordered phase ids", () => {
     const projectRoot = mkdtempSync(join(tmpdir(), "slop-ord-"));
     try {
