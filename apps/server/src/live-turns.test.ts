@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it } from "./test-api.js";
 import { LiveTurnRegistry } from "./live-turns.js";
 import {
   evaluateLiveTurnWatch,

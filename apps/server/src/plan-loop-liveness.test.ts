@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { after, describe, it } from "node:test";
+import { after, describe, it } from "./test-api.js";
 import express from "express";
 import {
   handlePlanLoopRouteError,
