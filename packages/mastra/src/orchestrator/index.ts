@@ -6444,11 +6444,17 @@ Phase id: ${input.phase.id}`;
         const inLoopDraftIssues = this.planningGateOutcome.latestDraftIssues
           ? this.planningGateOutcome.latestDraftIssues
           : this.planningGateOutcome.issues;
+        // Read the CURRENT RESEARCH.md so the extractor can resolve
+        // authoritative replacement values (e.g. a superseded constant → the
+        // value RESEARCH.md actually states) when re-drafting this round.
+        const researchBody = readResearch(project.rootPath, phase.id);
         priorCorrectedFacts = mergeCorrectedFacts(
           priorCorrectedFacts,
           correctedFactsFromDiagnosis({
             diagnosis: null,
             currentDraftIssues: inLoopDraftIssues,
+            researchBody,
+            researchHash: researchBody.trim() ? sha256Hex(researchBody) : undefined,
             researchNote: readChangeIntent(project.rootPath, phase.id)
               ?.researchNote,
           }),
@@ -7474,6 +7480,7 @@ Specification phase (changeKind=specification):
         diagnosis: readLatestDiagnosisForPhase(project.rootPath, phase.id),
         researchNote: intent.researchNote,
         researchHash: research.trim() ? sha256Hex(research) : undefined,
+        researchBody: research.trim() ? research : undefined,
       }),
     );
     if (priorCorrectedFacts.length > 0) {
@@ -12894,6 +12901,7 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
       diagnosis: priorDiagnosis,
       researchNote: readChangeIntent(project.rootPath, phase.id)?.researchNote,
       researchHash: research.trim() ? sha256Hex(research) : undefined,
+      researchBody: research.trim() ? research : undefined,
     });
     if (priorCorrectedFacts.length > 0) {
       log(

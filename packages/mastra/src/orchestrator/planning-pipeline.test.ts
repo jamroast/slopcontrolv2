@@ -990,6 +990,105 @@ describe("corrected facts (superseded values seeded into re-drafts)", () => {
     assert.deepEqual(facts, []);
   });
 
+  it("flags a fabricated/missing file gap with the fixed missing-file correction", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        latestDraftIssues: [
+          "Check 3 cites `auth.audience.test.ts`, which does not exist in the repo",
+        ],
+        researchHash: "abc123",
+      },
+      researchHash: "abc123",
+    });
+    assert.deepEqual(facts, [
+      {
+        rejected: "auth.audience.test.ts",
+        correction: "does not exist — use <real file>",
+      },
+    ]);
+  });
+
+  it("strips the assignment prefix and resolves the replacement from RESEARCH.md", () => {
+    const researchBody = [
+      "# RESEARCH",
+      "",
+      "JWT verification settings:",
+      "",
+      'aud="https://jamroast.com"',
+      "",
+    ].join("\n");
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        latestDraftIssues: [
+          'Check 2 pins `aud = "jamroast"`, which the current config supersedes',
+        ],
+        researchHash: "abc123",
+      },
+      researchHash: "abc123",
+      researchBody,
+    });
+    assert.deepEqual(facts, [
+      { rejected: "jamroast", correction: "https://jamroast.com" },
+    ]);
+  });
+
+  it("resolves a replacement from an unquoted NAME=value RESEARCH.md line", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        latestDraftIssues: [
+          'Check 4 asserts `SIGNING_KEY = "legacy-secret"`, which RESEARCH supersedes with the rotated key',
+        ],
+      },
+      researchBody: "- SIGNING_KEY=rotated-secret\n",
+    });
+    assert.deepEqual(facts, [
+      { rejected: "legacy-secret", correction: "rotated-secret" },
+    ]);
+  });
+
+  it("drops researchBody-derived facts when RESEARCH.md was regenerated", () => {
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: {
+        latestDraftIssues: [
+          'Check 2 pins `aud = "jamroast"`, which the current config supersedes',
+        ],
+        researchHash: "old-hash",
+      },
+      researchHash: "new-hash",
+      researchBody: 'aud="https://jamroast.com"\n',
+    });
+    assert.deepEqual(facts, []);
+  });
+
+  it("extracts in-loop verdict gaps when diagnosis is null (self-heal loop)", () => {
+    const researchBody = [
+      'aud="https://jamroast.com"',
+      "",
+    ].join("\n");
+    const facts = correctedFactsFromDiagnosis({
+      diagnosis: null,
+      currentDraftIssues: [
+        'Check 2 pins `aud = "jamroast"`, which the current config supersedes',
+        "Check 3 cites `auth.audience.test.ts`, which does not exist in the repo",
+      ],
+      researchBody,
+      researchHash: "current-hash",
+    });
+    assert.deepEqual(facts, [
+      { rejected: "jamroast", correction: "https://jamroast.com" },
+      {
+        rejected: "auth.audience.test.ts",
+        correction: "does not exist — use <real file>",
+      },
+    ]);
+    const block = formatCorrectedFactsBlock(facts);
+    assert.match(block, /## Corrected facts/);
+    assert.match(block, /`jamroast`/);
+    assert.match(block, /`https:\/\/jamroast\.com`/);
+    assert.match(block, /`auth\.audience\.test\.ts`/);
+    assert.doesNotMatch(block, /verify the current value in RESEARCH\.md/);
+  });
+
   it("merges lists without duplicating a rejected value", () => {
     const merged = mergeCorrectedFacts(
       [{ rejected: "--bundle" }],
