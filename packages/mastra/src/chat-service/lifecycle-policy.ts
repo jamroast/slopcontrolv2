@@ -60,6 +60,13 @@ export type AdvanceDecision =
 
 function blockedReason(stage: RunStage): string {
   if (stage === "complete") return "Run already completed.";
+  if (stage === "blocked") {
+    // `blocked` is the escalation target of the draft-gate retry circuit breaker
+    // ("draft_retries_exhausted") as well as of budget-exhausted planning, so
+    // its operator stop text stays literal — the wording is part of the
+    // contract the operator surface is checked against.
+    return "Run is blocked. Use get_run / get_operator_suggestions, then retry_draft or rerun_research (planning failures), retry_development, retry_verify (worktree), or retry_root_verify (post-merge root) — do not invent a next step.";
+  }
   if (isTerminalRunStage(stage)) {
     return `Run is ${stage}. Use get_run / get_operator_suggestions, then retry_draft or rerun_research (planning failures), retry_development, retry_verify (worktree), or retry_root_verify (post-merge root) — do not invent a next step.`;
   }

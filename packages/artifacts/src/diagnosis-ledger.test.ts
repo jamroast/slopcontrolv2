@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { mergePlanningIssueLedger, normalizeGap } from "./diagnosis.js";
 import {
+  decideDraftRetryGate,
+  DRAFT_RETRY_FINGERPRINT_LIMIT,
+  draftIssuesFingerprint,
+  readDiagnosis,
   readLatestDiagnosisForPhase,
+  recordPhaseDraftRetryAttempt,
   sha256Hex,
   writeDiagnosisWithLedger,
   type PersistedDiagnosis,
@@ -308,5 +313,286 @@ describe("mergePlanningIssueLedger", () => {
     assert.deepEqual(ledger.researchIssues, []);
     assert.deepEqual(ledger.draftIssues, ["un-attributed rejection gap"]);
     assert.deepEqual(ledger.openIssues, ["un-attributed rejection gap"]);
+  });
+});
+
+describe("draftIssuesFingerprint", () => {
+  it("hashes the NORMALIZED SET (order/whitespace/case insensitive)", () => {
+    const a = draftIssuesFingerprint([
+      "Check 2 greps an ungrounded token",
+      "Verdict line undeclared",
+    ]);
+    const b = draftIssuesFingerprint([
+      "  verdict   LINE undeclared ",
+      "check 2 greps an ungrounded token",
+    ]);
+    assert.equal(a, b);
+    assert.equal(a.length, 16);
+  });
+
+  it("distinguishes a genuinely different rejection set", () => {
+    const a = draftIssuesFingerprint(["Check 2 greps an ungrounded token"]);
+    const b = draftIssuesFingerprint(["Check 3 greps an ungrounded token"]);
+    assert.notEqual(a, b);
+  });
+
+  it("returns an empty fingerprint for an empty set (breaker stays off)", () => {
+    assert.equal(draftIssuesFingerprint([]), "");
+    assert.equal(draftIssuesFingerprint(["   ", ""]), "");
+  });
+});
+
+describe("draft-gate retry circuit breaker (phase-durable)", () => {
+  const rejectionDiagnosis = (
+    over: Partial<PersistedDiagnosis>,
+  ): PersistedDiagnosis => ({
+    audience: "coding",
+    operatorActions: [],
+    class: "process",
+    confidence: "high",
+    title: "Draft rejected",
+    rootCause: "x",
+    evidence: "x",
+    nextActions: "Retry draft.",
+    fingerprint: "planning-draft-failed-abc",
+    codingAgentShouldFix: true,
+    tags: ["planning", "draft", "draft-failed"],
+    updatedAt: new Date().toISOString(),
+    ...over,
+  });
+
+  it("persists the fingerprint + count on the PHASE copy, never the run copy", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-retry-phase-"));
+    const fingerprint = draftIssuesFingerprint(["bare npm test", "brittle grep"]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      rejectionDiagnosis({
+        phaseId: "p1",
+        draftIssues: ["bare npm test", "brittle grep"],
+        latestDraftIssues: ["bare npm test", "brittle grep"],
+        retryFingerprint: fingerprint,
+      }),
+      "p1",
+    );
+    // Authoritative state: the phase ledger.
+    const phase = readLatestDiagnosisForPhase(root, "p1")!;
+    assert.equal(phase.retryFingerprint, fingerprint);
+    assert.equal(phase.retryCount, 0);
+    // The run copy is rewritten by every diagnosis on that run — the breaker
+    // must not live there (a fresh run for the same phase would reset it).
+    const runCopy = readDiagnosis(root, "run-1")!;
+    assert.equal(runCopy.retryFingerprint, undefined);
+    assert.equal(runCopy.retryCount, undefined);
+  });
+
+  it("increments on an identical rejection and resets on a distinct one", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-retry-count-"));
+    const first = draftIssuesFingerprint(["gap A"]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      rejectionDiagnosis({
+        phaseId: "p1",
+        latestDraftIssues: ["gap A"],
+        retryFingerprint: first,
+      }),
+      "p1",
+    );
+
+    assert.equal(
+      recordPhaseDraftRetryAttempt(root, "p1", first)?.retryCount,
+      1,
+    );
+    assert.equal(
+      recordPhaseDraftRetryAttempt(root, "p1", first)?.retryCount,
+      2,
+    );
+    // Same fingerprint, reworded/whitespace/case → still the same rejection.
+    assert.equal(
+      recordPhaseDraftRetryAttempt(
+        root,
+        "p1",
+        draftIssuesFingerprint(["  GAP   a "]),
+      )?.retryCount,
+      3,
+    );
+
+    // A genuinely different rejection set starts a fresh budget.
+    const second = draftIssuesFingerprint(["gap B"]);
+    const reset = recordPhaseDraftRetryAttempt(root, "p1", second)!;
+    assert.equal(reset.retryCount, 1);
+    assert.equal(reset.retryFingerprint, second);
+    assert.equal(
+      readLatestDiagnosisForPhase(root, "p1")!.retryFingerprint,
+      second,
+    );
+  });
+
+  it("resets the counter when a new draft failure writes a different set", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-retry-write-"));
+    const first = draftIssuesFingerprint(["gap A"]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      rejectionDiagnosis({
+        phaseId: "p1",
+        latestDraftIssues: ["gap A"],
+        retryFingerprint: first,
+      }),
+      "p1",
+    );
+    recordPhaseDraftRetryAttempt(root, "p1", first);
+    recordPhaseDraftRetryAttempt(root, "p1", first);
+    assert.equal(readLatestDiagnosisForPhase(root, "p1")!.retryCount, 2);
+
+    // The next verdict rejects a DIFFERENT set — the stale count must not
+    // block its first retry.
+    const second = draftIssuesFingerprint(["gap B"]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-2",
+      rejectionDiagnosis({
+        phaseId: "p1",
+        latestDraftIssues: ["gap B"],
+        retryFingerprint: second,
+      }),
+      "p1",
+    );
+    const persisted = readLatestDiagnosisForPhase(root, "p1")!;
+    assert.equal(persisted.retryFingerprint, second);
+    assert.equal(persisted.retryCount, 0);
+  });
+
+  it("carries the breaker forward through unrelated (non-planning) diagnoses", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-retry-carry-"));
+    const fingerprint = draftIssuesFingerprint(["gap A"]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      rejectionDiagnosis({
+        phaseId: "p1",
+        latestDraftIssues: ["gap A"],
+        retryFingerprint: fingerprint,
+      }),
+      "p1",
+    );
+    recordPhaseDraftRetryAttempt(root, "p1", fingerprint);
+    recordPhaseDraftRetryAttempt(root, "p1", fingerprint);
+
+    // A verify-flavoured failure re-stamps the ledger; it must not zero the
+    // breaker (the draft-gate fault is still the open one).
+    writeDiagnosisWithLedger(
+      root,
+      "run-2",
+      {
+        ...rejectionDiagnosis({ phaseId: "p1" }),
+        title: "Verify failed: tests",
+        fingerprint: "verify-abc123",
+        tags: ["verify"],
+      },
+      "p1",
+    );
+    const persisted = readLatestDiagnosisForPhase(root, "p1")!;
+    assert.equal(persisted.retryFingerprint, fingerprint);
+    assert.equal(persisted.retryCount, 2);
+  });
+
+  it("operator-informed retry clears the breaker (never permanently disabled)", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-retry-operator-"));
+    const fingerprint = draftIssuesFingerprint(["gap A"]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      rejectionDiagnosis({
+        phaseId: "p1",
+        latestDraftIssues: ["gap A"],
+        retryFingerprint: fingerprint,
+      }),
+      "p1",
+    );
+    recordPhaseDraftRetryAttempt(root, "p1", fingerprint);
+    recordPhaseDraftRetryAttempt(root, "p1", fingerprint);
+    assert.equal(readLatestDiagnosisForPhase(root, "p1")!.retryCount, 2);
+
+    const informed = recordPhaseDraftRetryAttempt(root, "p1", fingerprint, {
+      resetBreaker: true,
+    })!;
+    assert.equal(informed.retryCount, 1);
+    assert.equal(informed.retryFingerprint, fingerprint);
+  });
+
+  it("returns null (no breaker) when there is no phase diagnosis or set", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-retry-none-"));
+    assert.equal(
+      recordPhaseDraftRetryAttempt(root, "p1", draftIssuesFingerprint(["gap"])),
+      null,
+    );
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      rejectionDiagnosis({ phaseId: "p1" }),
+      "p1",
+    );
+    assert.equal(recordPhaseDraftRetryAttempt(root, "p1", ""), null);
+  });
+});
+
+describe("decideDraftRetryGate (retry_draft escalation decision)", () => {
+  const set = ["Check 2 greps `ungrounded-token`", "Verdict line undeclared"];
+
+  it("retries while the same rejection is under the budget", () => {
+    const fingerprint = draftIssuesFingerprint(set);
+    const decision = decideDraftRetryGate({
+      draftIssues: set,
+      priorFingerprint: fingerprint,
+      priorRetryCount: DRAFT_RETRY_FINGERPRINT_LIMIT - 1,
+    });
+    assert.equal(decision.action, "retry");
+    assert.equal(decision.retryCount, DRAFT_RETRY_FINGERPRINT_LIMIT);
+  });
+
+  it("escalates once the same rejection reached the budget", () => {
+    const fingerprint = draftIssuesFingerprint(set);
+    const decision = decideDraftRetryGate({
+      draftIssues: set,
+      priorFingerprint: fingerprint,
+      priorRetryCount: DRAFT_RETRY_FINGERPRINT_LIMIT,
+    });
+    assert.equal(decision.action, "escalate");
+    assert.equal(decision.retryCount, DRAFT_RETRY_FINGERPRINT_LIMIT);
+    assert.equal(decision.fingerprint, fingerprint);
+  });
+
+  it("retries a DIFFERENT rejection set even at the budget", () => {
+    const decision = decideDraftRetryGate({
+      draftIssues: ["Scope still missing the migration bullet"],
+      priorFingerprint: draftIssuesFingerprint(set),
+      priorRetryCount: DRAFT_RETRY_FINGERPRINT_LIMIT,
+    });
+    assert.equal(decision.action, "retry");
+    assert.equal(decision.retryCount, 1);
+  });
+
+  it("operator-informed retry after `blocked` clears the breaker", () => {
+    const fingerprint = draftIssuesFingerprint(set);
+    const decision = decideDraftRetryGate({
+      draftIssues: set,
+      priorFingerprint: fingerprint,
+      priorRetryCount: DRAFT_RETRY_FINGERPRINT_LIMIT,
+      operatorInformed: true,
+    });
+    assert.equal(decision.action, "retry");
+    assert.equal(decision.retryCount, 1);
+  });
+
+  it("never escalates on an empty rejection set (breaker stays off)", () => {
+    const decision = decideDraftRetryGate({
+      draftIssues: [],
+      priorFingerprint: "",
+      priorRetryCount: DRAFT_RETRY_FINGERPRINT_LIMIT,
+    });
+    assert.equal(decision.action, "retry");
+    assert.equal(decision.fingerprint, "");
   });
 });

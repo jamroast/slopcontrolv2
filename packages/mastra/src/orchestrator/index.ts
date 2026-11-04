@@ -143,6 +143,7 @@ import {
   readLatestDiagnosisForPhase,
   mergePlanningIssueLedger,
   normalizeGap,
+  draftIssuesFingerprint,
   clearPhaseDiagnosis,
   clearRunDiagnosis,
   deleteRunDiagnosis,
@@ -377,6 +378,9 @@ import {
   shouldContinuePlanningSelfHeal,
   planningGateIssueFingerprint,
   formatPriorDraftFeedbackBlock,
+  formatCorrectedFactsBlock,
+  correctedFactsFromDiagnosis,
+  mergeCorrectedFacts,
   nextSelfHealDraftIssues,
   priorDraftJudgeIssuesFromDiagnosis,
   seedPriorQualityGaps,
@@ -385,6 +389,7 @@ import {
   runBoundedCriticLoop,
   resolvePlanningBudget,
   planningBudgetExhaustedDetail,
+  type CorrectedFact,
   type PlanningBudget,
 } from "./planning-pipeline.js";
 import {
@@ -6341,6 +6346,7 @@ Phase id: ${input.phase.id}`;
     let intentReclassified = false;
     let priorJudgeIssues: string[] = [];
     let priorQualityGapsSeed: string[] = [];
+    let priorCorrectedFacts: CorrectedFact[] = [];
     let researchReruns =
       readLatestDiagnosisForPhase(project.rootPath, phase.id)?.researchReruns ??
       0;
@@ -6431,6 +6437,22 @@ Phase id: ${input.phase.id}`;
         priorQualityGapsSeed = [
           ...(this.planningGateOutcome.openIssues ?? []),
         ];
+        // Corrected facts for this re-draft: the in-loop verdict's draft-
+        // attributed superseded values (the phase diagnosis was just deleted,
+        // so the loop must seed them explicitly). researchNote-sourced facts
+        // are added by draftPhase itself.
+        const inLoopDraftIssues = this.planningGateOutcome.latestDraftIssues
+          ? this.planningGateOutcome.latestDraftIssues
+          : this.planningGateOutcome.issues;
+        priorCorrectedFacts = mergeCorrectedFacts(
+          priorCorrectedFacts,
+          correctedFactsFromDiagnosis({
+            diagnosis: null,
+            currentDraftIssues: inLoopDraftIssues,
+            researchNote: readChangeIntent(project.rootPath, phase.id)
+              ?.researchNote,
+          }),
+        );
 
         if (faultLeg === "research" || faultLeg === "both") {
           if (researchReruns >= planningBudget.researchReruns) {
@@ -6538,6 +6560,7 @@ Phase id: ${input.phase.id}`;
         selfHealRound: round,
         priorJudgeIssues,
         priorQualityGapsSeed,
+        priorCorrectedFacts,
         researchReruns,
         planningBudget,
         planningDeadlineMs,
@@ -7202,6 +7225,12 @@ Phase id: ${phase.id}`;
     selfHealRound?: number;
     /** Prior self-heal round's judge gaps, injected into the re-draft prompt. */
     priorJudgeIssues?: string[];
+    /**
+     * Values the operator's research / prior rejection already superseded,
+     * injected into the re-draft prompt so the drafter stops reproducing them.
+     * Derived from the phase ledger + Change Intent researchNote when omitted.
+     */
+    priorCorrectedFacts?: CorrectedFact[];
     /** Cumulative quality-judge convergence gaps carried across self-heal rounds. */
     priorQualityGapsSeed?: string[];
     /** Research re-runs already consumed for this phase (carried across rounds). */
@@ -7435,8 +7464,31 @@ Specification phase (changeKind=specification):
 `
         : "";
 
+    // Corrected facts: values the operator's own research / a prior rejection
+    // already superseded. Sourced from the phase ledger + Change Intent
+    // researchNote (both classified upstream) — never a fresh generator call —
+    // plus whatever the caller seeded from the in-loop verdict.
+    const priorCorrectedFacts = mergeCorrectedFacts(
+      input.priorCorrectedFacts ?? [],
+      correctedFactsFromDiagnosis({
+        diagnosis: readLatestDiagnosisForPhase(project.rootPath, phase.id),
+        researchNote: intent.researchNote,
+        researchHash: research.trim() ? sha256Hex(research) : undefined,
+      }),
+    );
+    if (priorCorrectedFacts.length > 0) {
+      log(
+        project,
+        run,
+        `--- Drafting with ${priorCorrectedFacts.length} corrected fact(s) from research / prior rejection ---\n${priorCorrectedFacts
+          .map((fact) => `- ${fact.rejected}${fact.correction ? ` → ${fact.correction}` : ""}`)
+          .join("\n")}`,
+      );
+    }
+
     const priorFeedbackBlock = formatPriorDraftFeedbackBlock(
       priorJudgeIssues ?? [],
+      priorCorrectedFacts,
     );
 
     const buildDraftPrompt = (slim: boolean) => {
@@ -7612,6 +7664,16 @@ ${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, sli
           draftFaults: isJudgeVerdict ? (opts?.draftFaults ?? []) : [],
         },
       );
+      // Draft-gate retry circuit breaker: persist the normalized set of
+      // DRAFT-attributed rejections this verdict produced. An empty (or
+      // research-only) split means a draft retry cannot converge, so the
+      // breaker stays off. Never key off the cumulative ledger — it accretes
+      // judge rewordings and would change the hash every round.
+      const retryIssueSet =
+        latestDraftIssues !== undefined
+          ? latestDraftIssues
+          : nextSelfHealDraftIssues(detail, opts?.issues);
+      const retryFingerprint = draftIssuesFingerprint(retryIssueSet);
       if (deferFailureDiagnosis) {
         this.planningGateOutcome = {
           faultLeg: outcomeFaultLeg,
@@ -7653,6 +7715,9 @@ ${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, sli
             ? { researchReruns: researchReruns ?? prevDiagnosis?.researchReruns ?? 0 }
             : {}),
           ...(researchHash ? { researchHash } : {}),
+          ...(retryFingerprint
+            ? { draftIssuesFingerprint: retryFingerprint }
+            : {}),
           faultLeg:
             outcomeFaultLeg === "none" ? undefined : outcomeFaultLeg,
         }),
@@ -8355,6 +8420,7 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
           research: clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`),
           judgeFeedback: feedback,
           checkRules: automatedChecksRules,
+          correctedFacts: priorCorrectedFacts,
         });
         beforeStats = snapshotFileStats(watch);
         const retried = await runAgent(
@@ -12822,6 +12888,22 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
           .join("\n")}`,
       );
     }
+    // Corrected facts: superseded values from the operator's own research /
+    // prior rejection, so the re-draft stops reproducing them.
+    const priorCorrectedFacts = correctedFactsFromDiagnosis({
+      diagnosis: priorDiagnosis,
+      researchNote: readChangeIntent(project.rootPath, phase.id)?.researchNote,
+      researchHash: research.trim() ? sha256Hex(research) : undefined,
+    });
+    if (priorCorrectedFacts.length > 0) {
+      log(
+        project,
+        run,
+        `--- retry_draft: carrying ${priorCorrectedFacts.length} corrected fact(s) superseded by research / prior rejection ---\n${priorCorrectedFacts
+          .map((fact) => `- ${fact.rejected}${fact.correction ? ` → ${fact.correction}` : ""}`)
+          .join("\n")}`,
+      );
+    }
     deleteRunDiagnosis(project.rootPath, run.id);
     return this.draftPhase({
       project,
@@ -12831,6 +12913,8 @@ Append/update \`## Operator handoff\` in APPENDIX, then print DEV_COMPLETE only 
       listProjects: input.listProjects,
       priorJudgeIssues:
         priorJudgeIssues.length > 0 ? priorJudgeIssues : undefined,
+      priorCorrectedFacts:
+        priorCorrectedFacts.length > 0 ? priorCorrectedFacts : undefined,
     });
   }
 

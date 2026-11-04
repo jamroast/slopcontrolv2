@@ -13,6 +13,10 @@ import {
   appendRunLog,
   readDiagnosis,
   readLatestDiagnosisForPhase,
+  decideDraftRetryGate,
+  DRAFT_RETRY_FINGERPRINT_LIMIT,
+  recordPhaseDraftRetryAttempt,
+  type PersistedDiagnosis,
   diagnosisForRunStage,
   readVerifyStepsReport,
   probeMastraDbFile,
@@ -1064,6 +1068,40 @@ async function executeRetryRootVerify(
 
 const RETRY_DRAFT_STAGES = new Set(["failed", "interrupted"]);
 
+/**
+ * True for a persisted phase diagnosis produced by the draft gate. Only those
+ * failures may be retried with `retry_draft` once the run is `blocked` — a
+ * develop/verify-blocked run is not a PHASE.md drafting problem.
+ */
+function isDraftGateDiagnosis(diagnosis: PersistedDiagnosis | null): boolean {
+  if (!diagnosis) return false;
+  const tags = diagnosis.tags ?? [];
+  return (
+    tags.includes("draft") ||
+    (Array.isArray(diagnosis.latestDraftIssues) &&
+      diagnosis.latestDraftIssues.length > 0) ||
+    /^planning-draft/.test(diagnosis.fingerprint ?? "")
+  );
+}
+
+/**
+ * The draft-gate rejection set the last verdict produced. The cumulative
+ * ledger is deliberately NOT used: it accretes judge rewordings of the same
+ * underlying fault, so its fingerprint would drift every round and the
+ * circuit breaker would never trip.
+ */
+function persistedDraftIssueSet(
+  diagnosis: PersistedDiagnosis | null,
+): string[] {
+  if (!diagnosis) return [];
+  const issues =
+    Array.isArray(diagnosis.latestDraftIssues) &&
+    diagnosis.latestDraftIssues.length > 0
+      ? diagnosis.latestDraftIssues
+      : (diagnosis.draftIssues ?? diagnosis.issues ?? []);
+  return issues.map((issue) => issue.trim()).filter(Boolean);
+}
+
 /** Re-run draft only when RESEARCH.md is solid (no research agent). Background job. */
 async function executeRetryDraft(
   runId: string,
@@ -1083,7 +1121,13 @@ async function executeRetryDraft(
       body: { error: "Phase is superseded — it was split into narrower phases" },
     };
   }
-  if (!RETRY_DRAFT_STAGES.has(run.stage)) {
+  const priorDiagnosis = readLatestDiagnosisForPhase(project.rootPath, phase.id);
+  // `blocked` is the escalation target of the draft-gate circuit breaker, so an
+  // explicit operator retry_draft there is an INFORMED retry: it clears the
+  // breaker instead of being re-blocked by the same fingerprint.
+  const operatorInformedRetry =
+    run.stage === "blocked" && isDraftGateDiagnosis(priorDiagnosis);
+  if (!RETRY_DRAFT_STAGES.has(run.stage) && !operatorInformedRetry) {
     return {
       status: 409,
       body: {
@@ -1091,7 +1135,7 @@ async function executeRetryDraft(
         message:
           run.stage === "in_review"
             ? "retry_draft is not allowed at in_review. Use submit_review(request_changes) to revise PHASE.md (e.g. fix ## Automated Checks), then submit_review(approve) or advance_run."
-            : "retry_draft is only allowed when the run stage is failed or interrupted.",
+            : "retry_draft is only allowed when the run stage is failed or interrupted (or blocked by a draft-gate rejection).",
         stage: run.stage,
       },
     };
@@ -1133,6 +1177,63 @@ async function executeRetryDraft(
         message: "This run is already active.",
       },
     };
+  }
+
+  // Draft-gate circuit breaker: two automatic re-drafts that produced the SAME
+  // normalized rejection set stop the loop and escalate to the existing
+  // `blocked` operator surface (get_operator_suggestions / blockedReason stop
+  // text) — no new RunStage or advance-matrix cell. A distinct rejection set
+  // resets the counter, so a genuinely different fault still retries.
+  const retryGate = decideDraftRetryGate({
+    draftIssues: persistedDraftIssueSet(priorDiagnosis),
+    priorFingerprint: priorDiagnosis?.retryFingerprint,
+    priorRetryCount: priorDiagnosis?.retryCount,
+    operatorInformed: operatorInformedRetry,
+  });
+  const retryFingerprint = retryGate.fingerprint;
+  const priorRetryCount = retryGate.retryCount;
+  if (retryGate.action === "escalate") {
+    touchRunStage(run.id, "blocked");
+    updatePhaseStatus(phase.id, "blocked");
+    appendRunLog(
+      project.rootPath,
+      run.id,
+      `retry_draft blocked: the draft gate rejected the same issue set ${priorRetryCount} time(s) (fingerprint ${retryFingerprint}) — escalating to the operator surface (get_operator_suggestions).`,
+    );
+    return {
+      status: 409,
+      body: {
+        error: "draft_retries_exhausted",
+        message:
+          `Draft-gate rejection unchanged after ${priorRetryCount} automatic re-draft(s). ` +
+          "The run is blocked: inspect the diagnosis with get_operator_suggestions, then retry_draft (an informed retry clears the breaker) or rerun_research.",
+        hint: "get_operator_suggestions",
+        suggestedTools: [
+          "get_operator_suggestions",
+          "get_run",
+          "retry_draft",
+          "rerun_research",
+        ],
+        stage: "blocked",
+        retryFingerprint,
+        retryCount: priorRetryCount,
+      },
+    };
+  }
+  if (retryFingerprint) {
+    const recorded = recordPhaseDraftRetryAttempt(
+      project.rootPath,
+      phase.id,
+      retryFingerprint,
+      { resetBreaker: operatorInformedRetry },
+    );
+    if (recorded) {
+      appendRunLog(
+        project.rootPath,
+        run.id,
+        `retry_draft circuit breaker: fingerprint ${recorded.retryFingerprint}, attempt ${recorded.retryCount}/${DRAFT_RETRY_FINGERPRINT_LIMIT}${operatorInformedRetry ? " (operator-informed reset)" : ""}.`,
+      );
+    }
   }
 
   touchRunStage(run.id, "drafting");

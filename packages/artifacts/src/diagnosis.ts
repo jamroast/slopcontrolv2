@@ -48,6 +48,19 @@ export type PersistedDiagnosis = {
   /** Research re-runs that did not unblock the phase (budget for A3). */
   researchReruns?: number;
   /**
+   * Normalized fingerprint of the draft-gate rejection set (see
+   * `draftIssuesFingerprint`). Durable on the PHASE diagnosis copy only — the
+   * draft-gate circuit breaker compares it with the CURRENT rejection set to
+   * decide whether another automatic re-draft can make progress.
+   */
+  retryFingerprint?: string;
+  /**
+   * Automatic re-drafts already spent on `retryFingerprint`. Resets to 0 when
+   * the rejection set changes (a genuinely different fault still retries) and
+   * when the operator issues an informed `retry_draft` after `blocked`.
+   */
+  retryCount?: number;
+  /**
    * SHA-256 hex of the RESEARCH.md body at the time this diagnosis was
    * written. seedPriorQualityGaps invalidates research-attributed gaps only
    * when the content changed — mtime is unreliable (rewrite-same-content,
@@ -90,6 +103,70 @@ export function normalizeGap(gap: string): string {
 /** SHA-256 hex of a document body (staleness key for RESEARCH.md). */
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/**
+ * Stable fingerprint for a draft-gate rejection SET (order/whitespace/case
+ * insensitive), mirroring `planningGateIssueFingerprint` in the orchestrator.
+ *
+ * The detail-based `fingerprint` on the diagnosis hashes prose, so a judge
+ * rewording of the same underlying fault yields a new hash and an identical
+ * rejection bounces between runs forever. This helper keys off the normalized
+ * set instead, which is what the draft-gate circuit breaker compares.
+ */
+/** Identical draft-gate rejection sets allowed before escalating to `blocked`. */
+export const DRAFT_RETRY_FINGERPRINT_LIMIT = 2;
+
+/**
+ * What `retry_draft` should do given the last persisted rejection fingerprint
+ * and the current rejection set.
+ *
+ * - `escalate`: the same rejection set has already been re-drafted
+ *   `DRAFT_RETRY_FINGERPRINT_LIMIT` times — another identical attempt cannot
+ *   converge, so stop and surface the operator gate.
+ * - `retry`: a genuinely different rejection (fresh budget) or an
+ *   operator-informed retry after the run already escalated.
+ */
+export type DraftRetryGateDecision =
+  | { action: "escalate"; fingerprint: string; retryCount: number }
+  | { action: "retry"; fingerprint: string; retryCount: number };
+
+export function decideDraftRetryGate(opts: {
+  /** CURRENT draft-gate rejection set (already trimmed). */
+  draftIssues: string[];
+  /** `retryFingerprint` from the persisted phase diagnosis, if any. */
+  priorFingerprint?: string;
+  /** `retryCount` from the persisted phase diagnosis, if any. */
+  priorRetryCount?: number;
+  /** True when the operator explicitly retried an already-`blocked` run. */
+  operatorInformed?: boolean;
+}): DraftRetryGateDecision {
+  const fingerprint = draftIssuesFingerprint(opts.draftIssues);
+  const priorRetryCount = opts.priorRetryCount ?? 0;
+  const sameRejection =
+    fingerprint.length > 0 && opts.priorFingerprint === fingerprint;
+  if (
+    !opts.operatorInformed &&
+    sameRejection &&
+    priorRetryCount >= DRAFT_RETRY_FINGERPRINT_LIMIT
+  ) {
+    return { action: "escalate", fingerprint, retryCount: priorRetryCount };
+  }
+  return {
+    action: "retry",
+    fingerprint,
+    retryCount: sameRejection && !opts.operatorInformed ? priorRetryCount + 1 : 1,
+  };
+}
+
+export function draftIssuesFingerprint(draftIssues: string[]): string {
+  const normalized = draftIssues
+    .map((issue) => issue.replace(/\s+/g, " ").trim().toLowerCase())
+    .filter(Boolean)
+    .sort()
+    .join("|");
+  if (!normalized) return "";
+  return sha256Hex(normalized).slice(0, 16);
 }
 
 function mergeGapSet(
