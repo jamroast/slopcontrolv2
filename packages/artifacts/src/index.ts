@@ -2721,9 +2721,13 @@ export function resolvePhaseDocFromAgentTurn(opts: {
   };
 
   const pathPriority = (path: string): number => {
-    if (path === canonical) return 0; // prefer canonical
-    if (changed.has(path)) return 2; // mistake paths that changed this turn
-    return 3; // unchanged leftovers
+    // A file written this turn on the canonical path outranks the reply.
+    // An unchanged leftover — including a prior failed draft's canonical
+    // PHASE.md — ranks below this turn's reply (priority 1) and below a
+    // file written this turn. Otherwise a structurally valid stale doc wins
+    // forever and the gate judges the file the agent did not just write.
+    if (changed.has(path)) return path === canonical ? 0 : 2;
+    return 4;
   };
 
   const acceptsContent = (doc: string): boolean => {
@@ -2775,7 +2779,8 @@ export function resolvePhaseDocFromAgentTurn(opts: {
   }
 
   // Re-run safety: a prior failed draft may have left a valid PHASE.md that
-  // did not change this turn (canonical or matching root).
+  // did not change this turn. Fallback only — a phase-matching document in
+  // this turn's reply, or a file written this turn, outranks it.
   for (const path of watch) {
     if (changed.has(path)) continue;
     if (!existsSync(path)) continue;

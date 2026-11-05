@@ -758,6 +758,139 @@ None.
     }
   });
 
+  it("prefers this turn's reply over an unchanged canonical PHASE.md", () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), "slop-harvest-stale-"));
+    try {
+      const phaseId = "31-there-is-a-miss-mapping-in-the-env-docke";
+      const stale = `# Phase 31-there-is-a-miss-mapping-in-the-env-docke: Stale plan
+
+## Scope
+
+Keep the old host-routing approach.
+
+## File Changes
+
+- docker-compose.yml
+
+## Success Criteria
+
+- Hosts resolve via the old address
+
+## Automated Checks
+
+\`\`\`bash
+npm test
+\`\`\`
+
+## Blueprint Deltas
+
+None.
+`;
+      mkdirSync(join(projectRoot, ".slopcontrol", "phases", phaseId), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(projectRoot, ".slopcontrol", "phases", phaseId, "PHASE.md"),
+        stale,
+        "utf-8",
+      );
+      const watch = phaseDocWatchPaths(projectRoot, phaseId);
+      const before = snapshotFileStats(watch);
+      const fresh = `# Phase 31-there-is-a-miss-mapping-in-the-env-docke: Pass model names verbatim
+
+## Scope
+
+Stop tier-based :cloud strip/add in resolveModelId.
+
+## File Changes
+
+- src/lib/model-resolver.ts
+
+## Success Criteria
+
+- glm-5.2:cloud used as configured
+
+## Automated Checks
+
+\`\`\`bash
+npm test
+\`\`\`
+
+## Blueprint Deltas
+
+None.
+`;
+      const resolved = resolvePhaseDocFromAgentTurn({
+        projectRoot,
+        phaseId,
+        agentOutput: fresh,
+        beforeStats: before,
+        description:
+          "There is a miss mapping in the env docker model names",
+      });
+      assert.equal(resolved.gate.ok, true, resolved.gate.issues.join("; "));
+      assert.equal(resolved.source, "agent_output");
+      assert.match(resolved.doc, /Pass model names verbatim/);
+      assert.doesNotMatch(resolved.doc, /Stale plan/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an unchanged canonical PHASE.md when this turn only narrates", () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), "slop-harvest-narrate-"));
+    try {
+      const phaseId = "31-there-is-a-miss-mapping-in-the-env-docke";
+      const prior = `# Phase 31-there-is-a-miss-mapping-in-the-env-docke: Pass model names verbatim
+
+## Scope
+
+Stop tier-based :cloud strip/add in resolveModelId.
+
+## File Changes
+
+- src/lib/model-resolver.ts
+
+## Success Criteria
+
+- glm-5.2:cloud used as configured
+
+## Automated Checks
+
+\`\`\`bash
+npm test
+\`\`\`
+
+## Blueprint Deltas
+
+None.
+`;
+      mkdirSync(join(projectRoot, ".slopcontrol", "phases", phaseId), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(projectRoot, ".slopcontrol", "phases", phaseId, "PHASE.md"),
+        prior,
+        "utf-8",
+      );
+      const watch = phaseDocWatchPaths(projectRoot, phaseId);
+      const before = snapshotFileStats(watch);
+      const resolved = resolvePhaseDocFromAgentTurn({
+        projectRoot,
+        phaseId,
+        agentOutput: "PHASE.md is already written. No further changes.",
+        beforeStats: before,
+        description:
+          "There is a miss mapping in the env docker model names",
+      });
+      assert.equal(resolved.gate.ok, true, resolved.gate.issues.join("; "));
+      assert.equal(resolved.source, "tool_write");
+      assert.match(resolved.doc, /Pass model names verbatim/);
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("rejects retitled prior-phase PHASE that ignores RESEARCH focus", () => {
     const projectRoot = mkdtempSync(join(tmpdir(), "slop-harvest-align-"));
     try {
