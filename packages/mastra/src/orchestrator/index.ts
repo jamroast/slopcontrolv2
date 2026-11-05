@@ -378,6 +378,7 @@ import {
   shouldContinuePlanningSelfHeal,
   planningGateIssueFingerprint,
   formatPriorDraftFeedbackBlock,
+  bindingCorrectionsInstruction,
   formatCorrectedFactsBlock,
   correctedFactsFromDiagnosis,
   mergeCorrectedFacts,
@@ -7501,6 +7502,7 @@ Specification phase (changeKind=specification):
     const buildDraftPrompt = (slim: boolean) => {
       const pack = slim ? "" : adjacentPack ? `${adjacentPack}\n` : "";
       const blueprintClip = slim ? 2_500 : 6_000;
+      const bindingCorrections = bindingCorrectionsInstruction(priorJudgeIssues ?? []);
       return `Draft PHASE.md for phase ${phase.id} only (single phase).
 Phase id: ${phase.id}. Full context is in this message (description, Change Intent, RESEARCH.md, blueprint excerpt). Do NOT ask the operator for missing inputs — output the complete PHASE.md starting with \`# Phase …\`.
 Description:
@@ -7528,7 +7530,7 @@ Blueprint (excerpt — full at .slopcontrol/BLUEPRINT.md; prefer Live decisions)
 ${clipPromptSection("BLUEPRINT.md", clipBlueprintForPrompt(blueprint, blueprintClip), blueprintClip)}
 
 Research:
-${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, slim)}`;
+${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, slim)}${bindingCorrections ? `\n\n${bindingCorrections}\n` : ""}`;
     };
 
     const watch = phaseDocWatchPaths(project.rootPath, phase.id);
@@ -8428,6 +8430,7 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
           judgeFeedback: feedback,
           checkRules: automatedChecksRules,
           correctedFacts: priorCorrectedFacts,
+          priorJudgeIssues: verdict.gaps,
         });
         beforeStats = snapshotFileStats(watch);
         const retried = await runAgent(

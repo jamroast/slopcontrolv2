@@ -18,6 +18,8 @@ import {
   isPlanningJudgeParseFailure,
   phaseQualityRetryPrompt,
   formatPriorDraftFeedbackBlock,
+  verbatimDirectivesFromJudgeIssues,
+  bindingCorrectionsInstruction,
   formatCorrectedFactsBlock,
   correctedFactsFromDiagnosis,
   mergeCorrectedFacts,
@@ -1140,5 +1142,106 @@ describe("corrected facts (superseded values seeded into re-drafts)", () => {
       judgeFeedback: "FEEDBACK",
     });
     assert.ok(plain.includes("FEEDBACK\n\nRewrite the FULL PHASE.md"));
+  });
+
+  // The four corrections a draft-gate near-miss kept re-losing: exact constant,
+  // exact check target, negated grep, route/scope decision.
+  const PHASE_228_GAPS = [
+    'Check 2 pins `aud = "jamroast"`, which the current config supersedes — RESEARCH requires `aud = "https://jamroast.com"`.',
+    "Check 4 cites `me-dashboard-token.test.ts`, which does not exist — target `tests/integration/me-dashboard-audience.test.ts` instead.",
+    "Check 3 greps `enforceMcpAudience: false` in `auth.audience.test.ts`, but that value must not be present in the config.",
+    "Checks only cover `/api/me`; `/api/me/companies` must share the same flag (not GET /-only).",
+  ];
+
+  it("renders prior judge gaps as binding verbatim directives in the draft block", () => {
+    // Wired path: the block `draftPhase` actually injects, not the helper alone.
+    const block = formatPriorDraftFeedbackBlock(PHASE_228_GAPS);
+    assert.ok(block.startsWith(PRIOR_DRAFT_FEEDBACK_TITLE));
+    assert.match(block, /## Binding corrections/);
+
+    // Exact constant value, verbatim.
+    assert.ok(block.includes("https://jamroast.com"));
+    assert.match(
+      block,
+      /MUST use `aud = "https:\/\/jamroast\.com"` verbatim/,
+    );
+
+    // Exact check target — and the superseded file is still named by the gap set.
+    assert.ok(
+      PHASE_228_GAPS.some((gap) =>
+        gap.includes("me-dashboard-token.test.ts"),
+      ),
+    );
+    assert.ok(block.includes("me-dashboard-token.test.ts"));
+    assert.ok(block.includes("me-dashboard-audience.test.ts"));
+    assert.match(
+      block,
+      /MUST target the exact file `tests\/integration\/me-dashboard-audience\.test\.ts` \(do not rename or substitute\)/,
+    );
+
+    // Negated grep stays negated.
+    assert.ok(block.includes("enforceMcpAudience: false"));
+    assert.match(
+      block,
+      /The grep for `enforceMcpAudience: false` in `auth\.audience\.test\.ts` MUST remain "must not be present"/,
+    );
+
+    // Route/scope decision is pinned.
+    assert.match(
+      block,
+      /MUST keep `\/api\/me` and `\/api\/me\/companies`/,
+    );
+
+    // The advisory guidance pinned by the feedback harness is preserved.
+    assert.match(block, /fix the cause, not the wording/);
+    assert.match(block, /never re-assert the flagged token unchanged/);
+  });
+
+  it("mirrors the binding directives into the phase-quality retry prompt", () => {
+    const withPrior = phaseQualityRetryPrompt({
+      canonicalPath: "/tmp/PHASE.md",
+      intentBlock: "INTENT",
+      description: "desc",
+      research: "RESEARCH",
+      judgeFeedback: "FEEDBACK",
+      priorJudgeIssues: PHASE_228_GAPS,
+    });
+    assert.ok(withPrior.includes("do NOT introduce new names/values"));
+    assert.match(
+      withPrior,
+      /MUST use `aud = "https:\/\/jamroast\.com"` verbatim/,
+    );
+    assert.match(withPrior, /MUST keep `\/api\/me` and `\/api\/me\/companies`/);
+    assert.ok(withPrior.includes("must not be present"));
+
+    const withoutPrior = phaseQualityRetryPrompt({
+      canonicalPath: "/tmp/PHASE.md",
+      intentBlock: "INTENT",
+      description: "desc",
+      research: "RESEARCH",
+      judgeFeedback: "FEEDBACK",
+    });
+    assert.ok(!withoutPrior.includes("do NOT introduce new names/values"));
+    assert.ok(!withoutPrior.includes("## Binding corrections"));
+    // No-gap layout is unchanged (no stray blank-line drift).
+    assert.ok(withoutPrior.includes("FEEDBACK\n\nRewrite the FULL PHASE.md"));
+  });
+
+  it("omits binding text when there are no prior judge gaps", () => {
+    assert.equal(bindingCorrectionsInstruction([]), "");
+    assert.equal(verbatimDirectivesFromJudgeIssues([]), "");
+    assert.equal(bindingCorrectionsInstruction(["  "]), "");
+    assert.equal(formatPriorDraftFeedbackBlock([]), "");
+  });
+
+  it("gives an unrecognizable gap a generic binding directive", () => {
+    const block = formatPriorDraftFeedbackBlock([
+      "Success Criteria is still too vague to gate on.",
+    ]);
+    assert.match(block, /## Binding corrections/);
+    assert.match(
+      block,
+      /MUST reproduce this judge correction's exact wording verbatim/,
+    );
   });
 });
