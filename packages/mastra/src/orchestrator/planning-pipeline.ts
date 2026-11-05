@@ -215,11 +215,20 @@ export function phaseQualityRetryPrompt(opts: {
    * flagging.
    */
   correctedFacts?: CorrectedFact[];
+  /**
+   * Prior draft-gate judge gaps. Rendered as binding verbatim constraints so an
+   * in-loop critic repair reproduces the judge's exact corrections.
+   */
+  priorJudgeIssues?: string[];
 }): string {
   const corrected = formatCorrectedFactsBlock(opts.correctedFacts ?? []);
+  const verbatim = verbatimDirectivesFromJudgeIssues(opts.priorJudgeIssues ?? []);
+  const binding = bindingCorrectionsInstruction(opts.priorJudgeIssues ?? []);
+  const bindingLines = [verbatim, binding].filter(Boolean).join("");
+  const bindingSection = bindingLines ? `\n${bindingLines}` : "";
   return `Your previous PHASE.md failed the quality judge.
 ${opts.judgeFeedback}
-${corrected}
+${corrected}${bindingSection}
 Rewrite the FULL PHASE.md starting with \`# Phase …\` — output ONLY the markdown document.
 If you use write_file, path must be exactly: ${opts.canonicalPath}
 Required sections: ## Scope, ## File Changes, ## Success Criteria, ## Automated Checks (bash fence), ## Blueprint Deltas.
@@ -825,6 +834,223 @@ function looksLikeFilePath(value: string): boolean {
 }
 
 /**
+ * Gap wording that requires something to be ABSENT (a negated grep). Kept
+ * structural: the gate criteria themselves are untouched — this only decides
+ * how the already-judged gap is rendered.
+ */
+const NEGATED_PRESENCE_RE =
+  /\b(?:must not be present|(?:is|are|should|must)\s+not\s+(?:be\s+)?present|no such|absent)\b/i;
+
+/** A bare (unquoted) repo path token inside a gap line, e.g. `tests/x.test.ts`. */
+const BARE_FILE_PATH_RE =
+  /(?:^|[\s`"'(])((?:[\w.@+-]+\/)+[\w.@+-]+\.(?:test\.)?[cm]?[jt]sx?)(?=$|[\s`"'),.;:])/g;
+
+/** A bare (unquoted) API route token inside a gap line, e.g. `/api/me`. */
+const BARE_ROUTE_PATH_RE =
+  /(?:^|[\s`"'(])(\/api\/[\w\-./:{}+*]*[\w\-}*])(?=$|[\s`"'),.;:])/g;
+
+/** An unquoted `NAME = value` assignment inside a gap line. */
+const UNQUOTED_ASSIGNMENT_RE =
+  /([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*=\s*(?!["'`])([^\s,;()\[\]"'`]+)/g;
+
+/** True when a value is an absolute route path (`/api/me`) rather than a file. */
+function looksLikeRoutePath(value: string): boolean {
+  if (!value.startsWith("/") || /\s/.test(value)) return false;
+  return !/\.[A-Za-z0-9]{1,8}$/.test(value);
+}
+
+/**
+ * True when a quoted token is a repo file path (not a URL, not an assignment,
+ * not a route). Used to decide which gap tokens become exact-file directives.
+ */
+function isFileCandidate(value: string): boolean {
+  if (!looksLikeFilePath(value)) return false;
+  if (looksLikeRoutePath(value)) return false;
+  if (/\s/.test(value)) return false;
+  if (isPrefixedAssignment(value)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return false;
+  return true;
+}
+
+/** File paths named inside a gap line (quoted first, then bare tokens). */
+function filePathsInGap(gap: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string) => {
+    const trimmed = value.trim();
+    if (!isFileCandidate(trimmed) || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  for (const value of quotedValues(gap)) push(value);
+  for (const match of gap.matchAll(BARE_FILE_PATH_RE)) push(match[1] ?? "");
+  return out;
+}
+
+/** Absolute route paths (`/api/...`) named inside a gap line. */
+function routePathsInGap(gap: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string) => {
+    const trimmed = value.trim();
+    if (!looksLikeRoutePath(trimmed) || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  for (const value of quotedValues(gap)) push(value);
+  for (const match of gap.matchAll(BARE_ROUTE_PATH_RE)) push(match[1] ?? "");
+  return out;
+}
+
+/** `NAME = value` pairs named inside a gap line (quoted or unquoted). */
+function assignmentsInGap(gap: string): Array<{ name: string; value: string }> {
+  const out: Array<{ name: string; value: string }> = [];
+  const seen = new Set<string>();
+  const push = (name: string, value: string) => {
+    const key = `${name}=${value}`;
+    if (!name || !value || seen.has(key)) return;
+    seen.add(key);
+    out.push({ name, value });
+  };
+  for (const assignment of prefixedAssignments(gap)) {
+    push(assignment.name, assignment.value);
+  }
+  for (const match of gap.matchAll(UNQUOTED_ASSIGNMENT_RE)) {
+    push(
+      (match[1] ?? "").trim(),
+      (match[2] ?? "").trim().replace(/[.,;:]+$/, ""),
+    );
+  }
+  return out;
+}
+
+/**
+ * The token a negated-grep gap must keep asserting as absent, e.g.
+ * `enforceMcpAudience: false`. Prefers an assignment-shaped quoted token, then
+ * any single-word quoted token. Prose (the negation phrasing itself) never
+ * qualifies.
+ */
+function negatedGrepToken(gap: string): string | undefined {
+  const candidates = quotedValues(gap).filter(
+    (value) =>
+      !looksLikeRoutePath(value) &&
+      !isFileCandidate(value) &&
+      !NEGATED_PRESENCE_RE.test(value),
+  );
+  const token =
+    candidates.find((value) => /[=:]/.test(value)) ??
+    candidates.find((value) => !/\s/.test(value));
+  if (token) return token;
+  const assignment = assignmentsInGap(gap)[0];
+  return assignment ? `${assignment.name}: ${assignment.value}` : undefined;
+}
+
+/**
+ * Hard imperatives for one judge gap. A gap that carries a superseded /
+ * fabricated mention keeps only its final candidate token (the correction);
+ * the superseded one is already carried by the corrected-facts block and the
+ * raw gap bullet. Returns `[]` when nothing recognizable was found.
+ */
+function gapVerbatimDirectives(gap: string): string[] {
+  const supersededGap =
+    SUPERSEDED_VALUE_RE.test(gap) || FABRICATED_FILE_RE.test(gap);
+  const required = <T>(items: T[]): T[] => {
+    if (!supersededGap) return items;
+    return items.length > 1 ? [items[items.length - 1]!] : [];
+  };
+  const out: string[] = [];
+  const negated = NEGATED_PRESENCE_RE.test(gap);
+  const files = filePathsInGap(gap);
+  const routes = routePathsInGap(gap);
+  const assignments = required(assignmentsInGap(gap));
+  const grepFile = files[0];
+  let negatedDirective = false;
+
+  for (const assignment of assignments) {
+    out.push(
+      `MUST use \`${assignment.name} = "${assignment.value}"\` verbatim — do not paraphrase, rename, or substitute the value.`,
+    );
+  }
+
+  if (negated) {
+    const token = negatedGrepToken(gap);
+    if (token) {
+      out.push(
+        grepFile
+          ? `The grep for \`${token}\` in \`${grepFile}\` MUST remain "must not be present" — do not flip it into a positive assertion.`
+          : `The grep for \`${token}\` MUST remain "must not be present" — do not flip it into a positive assertion.`,
+      );
+      negatedDirective = true;
+    }
+  }
+
+  if (routes.length >= 2) {
+    const list = routes.map((route) => `\`${route}\``).join(" and ");
+    out.push(
+      `MUST keep ${list} sharing one flag (not GET /-only) — do not scope the flag to a single route.`,
+    );
+  } else if (routes.length === 1) {
+    out.push(
+      `MUST keep the route \`${routes[0]}\` exactly as scoped (not GET /-only) — do not rename or narrow it.`,
+    );
+  }
+
+  for (const file of required(files)) {
+    // The negated-grep directive above already pins this file verbatim.
+    if (negatedDirective && file === grepFile) continue;
+    out.push(
+      `MUST target the exact file \`${file}\` (do not rename or substitute).`,
+    );
+  }
+
+  return out;
+}
+
+/**
+ * Render prior draft-gate judge gaps as BINDING verbatim constraints. Pure and
+ * deterministic (no LLM): each gap contributes the exact constants, file
+ * paths, negated-grep requirements, and route/scope decisions the judge named.
+ * A gap with no recognizable token still gets one generic binding directive, so
+ * no gap silently loses binding treatment. Returns "" for an empty list.
+ */
+export function verbatimDirectivesFromJudgeIssues(issues: string[]): string {
+  const directives: string[] = [];
+  const seen = new Set<string>();
+  const push = (directive: string) => {
+    const key = directive.trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    directives.push(directive);
+  };
+  for (const raw of issues) {
+    const gap = (raw ?? "").replace(/\s+/g, " ").trim();
+    if (!gap) continue;
+    const found = gapVerbatimDirectives(gap);
+    if (found.length === 0) {
+      push(
+        `MUST reproduce this judge correction's exact wording verbatim — no paraphrase, no rename, no substitute: ${gap}`,
+      );
+      continue;
+    }
+    for (const directive of found) push(directive);
+  }
+  if (directives.length === 0) return "";
+  return `## Binding corrections from the quality judge (reproduce verbatim — these are not suggestions)\n${directives
+    .map((directive) => `- ${directive}`)
+    .join("\n")}\n`;
+}
+
+/**
+ * Trailing binding paragraph for a retried draft prompt. Empty when there are
+ * no prior judge gaps, so a first draft keeps its original prompt shape.
+ */
+export function bindingCorrectionsInstruction(issues: string[]): string {
+  const gaps = issues.filter((issue) => (issue ?? "").trim());
+  if (gaps.length === 0) return "";
+  return `BINDING CORRECTIONS: this is a retried draft. MUST reproduce the judge's exact file paths, constant values, and route/scope decisions verbatim; do NOT introduce new names/values.`;
+}
+
+/**
  * Deterministic RESEARCH.md resolver: the exact `NAME=value` / `NAME="value"`
  * line keyed to the assignment name (never free-text, never an LLM call).
  * Returns `undefined` when RESEARCH.md does not state the assignment.
@@ -1029,8 +1255,10 @@ export function formatPriorDraftFeedbackBlock(
   const corrected = formatCorrectedFactsBlock(correctedFacts);
   if (issues.length === 0) return corrected;
   const correctedSection = corrected ? `\n${corrected}` : "";
+  const verbatim = verbatimDirectivesFromJudgeIssues(issues);
+  const verbatimSection = verbatim ? `\n${verbatim}` : "";
   return `${formatJudgeFeedbackBlock({
     title: PRIOR_DRAFT_FEEDBACK_TITLE,
     gaps: issues,
-  })}\nHow to address them: fix the cause, not the wording. For an ungrounded-token gap (a check greps a string RESEARCH never quoted), re-scope the check to tokens quoted in RESEARCH's \`## Check targets (verified)\`, or verify the exact string against the target file with read_file before asserting it — never re-assert the flagged token unchanged.\n${correctedSection}`;
+  })}\nHow to address them: fix the cause, not the wording. For an ungrounded-token gap (a check greps a string RESEARCH never quoted), re-scope the check to tokens quoted in RESEARCH's \`## Check targets (verified)\`, or verify the exact string against the target file with read_file before asserting it — never re-assert the flagged token unchanged.\n${verbatimSection}${correctedSection}`;
 }
