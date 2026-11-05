@@ -5,15 +5,27 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { mergePlanningIssueLedger, normalizeGap } from "./diagnosis.js";
 import {
+  applyGapIdentityMatches,
+  buildPlanningFailureDiagnosis,
+  canonicalGapId,
   decideDraftRetryGate,
+  decidePlanningDeadlock,
+  decidePlanningDeadlockRetryGate,
   DRAFT_RETRY_FINGERPRINT_LIMIT,
   draftIssuesFingerprint,
+  mergePlanningContradictions,
+  selectDraftRetryIssueSet,
+  PLANNING_CONTRADICTION_DEADLOCK_LIMIT,
   readDiagnosis,
   readLatestDiagnosisForPhase,
   recordPhaseDraftRetryAttempt,
+  recordPhasePlanningAttempt,
+  resetPhasePlanningBudget,
+  semanticGapSetFingerprint,
   sha256Hex,
   writeDiagnosisWithLedger,
   type PersistedDiagnosis,
+  type PlanningGapContradiction,
 } from "./index.js";
 
 describe("normalizeGap", () => {
@@ -342,6 +354,96 @@ describe("draftIssuesFingerprint", () => {
   });
 });
 
+describe("selectDraftRetryIssueSet (retry_draft gate input)", () => {
+  it("prefers this verdict's draft-attributed split", () => {
+    assert.deepEqual(
+      selectDraftRetryIssueSet({
+        latestDraftIssues: ["verdict gap"],
+        draftIssues: ["cumulative gap"],
+        issues: ["raw gap"],
+      }),
+      ["verdict gap"],
+    );
+  });
+
+  it("falls through an EMPTY cumulative draft ledger to the raw issues", () => {
+    // A non-judge gate failure (e.g. the Change Intent gate) carries an empty
+    // draftIssues ledger forward while the fingerprinted rejection set lives
+    // on `issues` — fingerprinting [] would disable the breaker entirely.
+    assert.deepEqual(
+      selectDraftRetryIssueSet({
+        latestDraftIssues: [],
+        draftIssues: [],
+        issues: [" intent gap ", "", "second gap"],
+      }),
+      ["intent gap", "second gap"],
+    );
+  });
+
+  it("falls through an empty verdict split to the cumulative ledger", () => {
+    assert.deepEqual(
+      selectDraftRetryIssueSet({
+        latestDraftIssues: [],
+        draftIssues: ["cumulative gap"],
+        issues: ["raw gap"],
+      }),
+      ["cumulative gap"],
+    );
+  });
+
+  it("returns an empty set when every array is empty", () => {
+    assert.deepEqual(
+      selectDraftRetryIssueSet({ latestDraftIssues: [], draftIssues: [], issues: [] }),
+      [],
+    );
+    assert.deepEqual(selectDraftRetryIssueSet({}), []);
+  });
+});
+
+describe("buildPlanningFailureDiagnosis breaker continuity", () => {
+  const baseOpts = {
+    stage: "draft" as const,
+    title: "Draft rejected",
+    detail: "gap A; gap B",
+    phaseId: "p1",
+    runId: "run-1",
+  };
+
+  it("carries the accumulated retryCount forward on an IDENTICAL fingerprint", () => {
+    const fingerprint = draftIssuesFingerprint(["gap A", "gap B"]);
+    const diag = buildPlanningFailureDiagnosis({
+      ...baseOpts,
+      draftIssuesFingerprint: fingerprint,
+      priorRetryFingerprint: fingerprint,
+      priorRetryCount: 2,
+    });
+    assert.equal(diag.retryFingerprint, fingerprint);
+    assert.equal(
+      diag.retryCount,
+      2,
+      "every failure rewrites the diagnosis — resetting the count here would stop the breaker ever escalating",
+    );
+  });
+
+  it("starts a fresh budget on a DISTINCT fingerprint", () => {
+    const diag = buildPlanningFailureDiagnosis({
+      ...baseOpts,
+      draftIssuesFingerprint: draftIssuesFingerprint(["gap A", "gap B"]),
+      priorRetryFingerprint: draftIssuesFingerprint(["unrelated gap"]),
+      priorRetryCount: 2,
+    });
+    assert.equal(diag.retryCount, 0);
+  });
+
+  it("starts at zero when there is no prior fingerprint", () => {
+    const diag = buildPlanningFailureDiagnosis({
+      ...baseOpts,
+      draftIssuesFingerprint: draftIssuesFingerprint(["gap A"]),
+    });
+    assert.equal(diag.retryCount, 0);
+  });
+});
+
 describe("draft-gate retry circuit breaker (phase-durable)", () => {
   const rejectionDiagnosis = (
     over: Partial<PersistedDiagnosis>,
@@ -594,5 +696,292 @@ describe("decideDraftRetryGate (retry_draft escalation decision)", () => {
     });
     assert.equal(decision.action, "retry");
     assert.equal(decision.fingerprint, "");
+  });
+
+  it("semantic identities trip the breaker on a REWORDED identical rejection", () => {
+    // The 228 incident: the judge rewords the same fault every round, the
+    // literal fingerprint drifts, and the breaker never trips. With canonical
+    // gap identities, both wordings share one id → one fingerprint.
+    const original = [
+      "Automated Checks target src/lib/chat/audience.test.ts, which is not declared in ## File Changes",
+    ];
+    const reworded = [
+      "The check suite asserts src/lib/chat/audience.test.ts but that path never appears in the File Changes section",
+    ];
+    // Reconciler matched the reworded gap to the original → shared identity.
+    const identities = applyGapIdentityMatches(undefined, [
+      { gap: original[0]! },
+      { gap: reworded[0]!, matchesGap: original[0]! },
+    ]);
+    const firstFingerprint = semanticGapSetFingerprint(original, identities);
+    const secondFingerprint = semanticGapSetFingerprint(reworded, identities);
+    assert.equal(firstFingerprint, secondFingerprint);
+    // Literal fingerprints WOULD differ (the old defeating behaviour).
+    assert.notEqual(
+      draftIssuesFingerprint(original),
+      draftIssuesFingerprint(reworded),
+    );
+
+    const decision = decideDraftRetryGate({
+      draftIssues: reworded,
+      priorFingerprint: firstFingerprint,
+      priorRetryCount: DRAFT_RETRY_FINGERPRINT_LIMIT,
+      gapIdentities: identities,
+    });
+    assert.equal(decision.action, "escalate");
+  });
+
+  it("semantic fingerprint still distinguishes a genuinely different set", () => {
+    const identities = applyGapIdentityMatches(undefined, [
+      { gap: "gap A" },
+      { gap: "gap B" },
+    ]);
+    const a = semanticGapSetFingerprint(["gap A"], identities);
+    const b = semanticGapSetFingerprint(["gap B"], identities);
+    assert.notEqual(a, b);
+  });
+});
+
+describe("applyGapIdentityMatches", () => {
+  it("a same-classified rewording inherits the matched prior's canonical id", () => {
+    const prior = "Check 7 uses bare `npm test` without a path";
+    const reworded = "check seven invokes npm test with no working directory";
+    const identities = applyGapIdentityMatches(undefined, [
+      { gap: prior },
+      { gap: reworded, matchesGap: prior },
+    ]);
+    assert.equal(
+      identities[normalizeGap(prior)],
+      identities[normalizeGap(reworded)],
+    );
+    // The shared id is the PRIOR's canonical id (stable across rewordings).
+    assert.equal(identities[normalizeGap(prior)], canonicalGapId(prior));
+  });
+
+  it("an unmatched (new) gap keeps its own canonical id", () => {
+    const identities = applyGapIdentityMatches(undefined, [
+      { gap: "gap A" },
+      { gap: "gap B" },
+    ]);
+    assert.notEqual(
+      identities[normalizeGap("gap A")],
+      identities[normalizeGap("gap B")],
+    );
+    // Existing ids are never re-stamped by later matches.
+    const next = applyGapIdentityMatches(identities, [{ gap: "gap C" }]);
+    assert.equal(next[normalizeGap("gap A")], identities[normalizeGap("gap A")]);
+  });
+});
+
+describe("mergePlanningContradictions", () => {
+  const contradiction = (
+    gap: string,
+    conflictsWith: string,
+  ): PlanningGapContradiction => ({
+    gap,
+    conflictsWith,
+    source: "ground-truth",
+    leg: "draft",
+    at: new Date().toISOString(),
+  });
+
+  it("accumulates and dedupes by (gap, conflictsWith) case-insensitively", () => {
+    const first = mergePlanningContradictions(undefined, [
+      contradiction("asserts file X is missing", "file X exists on disk"),
+    ]);
+    assert.equal(first.length, 1);
+    const second = mergePlanningContradictions(first, [
+      contradiction("ASSERTS FILE X IS MISSING", "File X exists on disk"),
+      contradiction("demands token Y", "token Y verified on disk"),
+    ]);
+    assert.equal(second.length, 2);
+  });
+});
+
+describe("decidePlanningDeadlock", () => {
+  const budget = { phaseMaxAttempts: 6, cumulativeMs: 3 * 60 * 60 * 1_000 };
+
+  it("deadlocks on cumulative attempts", () => {
+    const decision = decidePlanningDeadlock({
+      planningAttempts: 6,
+      contradictionCount: 0,
+      budget,
+    });
+    assert.equal(decision.deadlocked, true);
+    if (decision.deadlocked) assert.equal(decision.reason, "attempts");
+  });
+
+  it("deadlocks on cumulative wall-clock since the first planning failure", () => {
+    const now = Date.now();
+    const decision = decidePlanningDeadlock({
+      planningAttempts: 1,
+      planningStartedAt: new Date(now - 3 * 60 * 60 * 1_000).toISOString(),
+      contradictionCount: 0,
+      budget,
+      nowMs: now,
+    });
+    assert.equal(decision.deadlocked, true);
+    if (decision.deadlocked) assert.equal(decision.reason, "cumulative-ms");
+  });
+
+  it("deadlocks on the unarbitrated contradiction set", () => {
+    const decision = decidePlanningDeadlock({
+      planningAttempts: 1,
+      contradictionCount: PLANNING_CONTRADICTION_DEADLOCK_LIMIT,
+      budget,
+    });
+    assert.equal(decision.deadlocked, true);
+    if (decision.deadlocked) assert.equal(decision.reason, "contradictions");
+  });
+
+  it("does not deadlock inside the budget envelope", () => {
+    const now = Date.now();
+    const decision = decidePlanningDeadlock({
+      planningAttempts: 2,
+      planningStartedAt: new Date(now - 10 * 60_000).toISOString(),
+      contradictionCount: 1,
+      budget,
+      nowMs: now,
+    });
+    assert.equal(decision.deadlocked, false);
+  });
+});
+
+describe("decidePlanningDeadlockRetryGate (retry_draft 409 gate)", () => {
+  const deadlockDiagnosis = (
+    over: Partial<PersistedDiagnosis>,
+  ): PersistedDiagnosis => ({
+    audience: "operator",
+    operatorActions: [],
+    class: "process",
+    confidence: "high",
+    title: "Planning deadlock (attempts)",
+    rootCause: "x",
+    evidence: "x",
+    nextActions: "Break the deadlock.",
+    fingerprint: "planning-draft-planning-deadlock-abc",
+    codingAgentShouldFix: true,
+    tags: ["planning", "draft", "planning-deadlock"],
+    updatedAt: new Date().toISOString(),
+    ...over,
+  });
+
+  it("refuses a BLIND retry (failed/interrupted) with the deadlock payload", () => {
+    for (const stage of ["failed", "interrupted"]) {
+      const decision = decidePlanningDeadlockRetryGate({
+        stage,
+        diagnosis: deadlockDiagnosis({
+          openIssues: ["gap A"],
+          planningAttempts: 6,
+          contradictions: [
+            {
+              gap: "asserts file X missing",
+              conflictsWith: "file X exists",
+              source: "ground-truth",
+              at: "2026-11-05T00:00:00.000Z",
+            },
+          ],
+        }),
+      });
+      assert.equal(decision.action, "refuse", `stage ${stage} must be refused`);
+      if (decision.action === "refuse") {
+        assert.equal(decision.refusal.error, "planning_deadlock");
+        assert.match(decision.refusal.message, /judgement deadlock/);
+        assert.match(decision.refusal.message, /changing an INPUT/);
+        assert.ok(decision.refusal.suggestedTools.includes("rerun_research"));
+        assert.equal(decision.refusal.deadlock.planningAttempts, 6);
+        assert.equal(decision.refusal.deadlock.contradictions.length, 1);
+        assert.deepEqual(decision.refusal.deadlock.openIssues, ["gap A"]);
+      }
+    }
+  });
+
+  it("allows an explicit retry from the blocked surface as an informed reset", () => {
+    const decision = decidePlanningDeadlockRetryGate({
+      stage: "blocked",
+      diagnosis: deadlockDiagnosis({}),
+    });
+    assert.equal(decision.action, "allow");
+    if (decision.action === "allow") {
+      assert.equal(decision.informedReset, true);
+    }
+  });
+
+  it("ignores non-deadlock diagnoses entirely", () => {
+    const decision = decidePlanningDeadlockRetryGate({
+      stage: "failed",
+      diagnosis: deadlockDiagnosis({ tags: ["planning", "draft", "phase-quality"] }),
+    });
+    assert.equal(decision.action, "allow");
+    if (decision.action === "allow") {
+      assert.equal(decision.informedReset, false);
+    }
+    assert.equal(
+      decidePlanningDeadlockRetryGate({ stage: "failed", diagnosis: null })
+        .action,
+      "allow",
+    );
+  });
+});
+
+describe("phase planning attempt accounting (phase-durable)", () => {
+  const planningDiag = (over: Partial<PersistedDiagnosis>): PersistedDiagnosis => ({
+    audience: "coding",
+    operatorActions: [],
+    class: "process",
+    confidence: "high",
+    title: "Draft rejected",
+    rootCause: "x",
+    evidence: "x",
+    nextActions: "Retry draft.",
+    fingerprint: "planning-draft-failed-abc",
+    codingAgentShouldFix: true,
+    tags: ["planning", "draft", "draft-failed"],
+    updatedAt: new Date().toISOString(),
+    ...over,
+  });
+
+  it("increments attempts and anchors the clock once", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-plan-attempts-"));
+    writeDiagnosisWithLedger(root, "run-1", planningDiag({ phaseId: "p1" }), "p1");
+    const first = recordPhasePlanningAttempt(root, "p1")!;
+    assert.equal(first.planningAttempts, 1);
+    assert.ok(first.planningStartedAt);
+    const second = recordPhasePlanningAttempt(root, "p1")!;
+    assert.equal(second.planningAttempts, 2);
+    // The wall-clock anchor never moves once set.
+    assert.equal(second.planningStartedAt, first.planningStartedAt);
+  });
+
+  it("resetPhasePlanningBudget zeroes attempts + contradictions, keeps identities", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-plan-reset-"));
+    const identities = applyGapIdentityMatches(undefined, [{ gap: "gap A" }]);
+    writeDiagnosisWithLedger(
+      root,
+      "run-1",
+      planningDiag({
+        phaseId: "p1",
+        planningAttempts: 5,
+        planningStartedAt: new Date().toISOString(),
+        contradictions: [
+          {
+            gap: "asserts file X missing",
+            conflictsWith: "file X exists",
+            source: "ground-truth",
+            leg: "draft",
+            at: new Date().toISOString(),
+          },
+        ],
+        gapIdentities: identities,
+      }),
+      "p1",
+    );
+    assert.equal(resetPhasePlanningBudget(root, "p1"), true);
+    const persisted = readLatestDiagnosisForPhase(root, "p1")!;
+    assert.equal(persisted.planningAttempts, 0);
+    assert.equal(persisted.planningStartedAt, undefined);
+    assert.equal(persisted.contradictions, undefined);
+    // The semantic breaker ledger survives an informed reset.
+    assert.deepEqual(persisted.gapIdentities, identities);
   });
 });

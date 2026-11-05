@@ -32,6 +32,16 @@ export const PhaseDocQualityVerdictSchema = z.object({
    * Gaps where RESEARCH was adequate but PHASE failed to translate it.
    */
   draftFaults: z.array(z.string()),
+  /**
+   * Per-gap section attribution (OPTIONAL — older judges omit it). Drives
+   * section-scoped repair: each entry names the PHASE.md section (## heading
+   * text) whose rewrite closes the gap. When every gap carries a valid
+   * section, the repair leg rewrites only those sections instead of the full
+   * document (full rewrites regress judge-verified sections).
+   */
+  gapsDetailed: z
+    .array(z.object({ gap: z.string(), section: z.string() }))
+    .optional(),
 });
 
 export type PhaseDocQualityVerdict = z.infer<typeof PhaseDocQualityVerdictSchema>;
@@ -45,6 +55,7 @@ Schema:
 - resolvedGaps: string[] — prior gaps you verified as fixed, verbatim (empty when there were no prior gaps)
 - researchFaults: string[] — gaps only a re-research can fix: evidence missing from RESEARCH.md itself
 - draftFaults: string[] — gaps in how PHASE is written, including check mechanics, even when the target came from RESEARCH
+- gapsDetailed: array of { gap, section } — for each gap, the exact ## section heading of PHASE.md whose content is at fault (e.g. "## Automated Checks", "## Success Criteria", "## Scope", "## File Changes", "## Blueprint Deltas"). Copy gap verbatim from gaps[].
 
 Check ALL of:
 1. Required sections present and substantive: ## Scope, ## File Changes, ## Success Criteria, ## Automated Checks (bash fence), ## Blueprint Deltas — not placeholder/scaffold text.
@@ -130,6 +141,17 @@ export interface JudgePhaseDocQualityOptions {
    * inventing an unbounded stream of fresh issues (convergence pressure).
    */
   priorGaps?: string[];
+  /**
+   * The judge's OWN suggestedFixes from earlier verdicts — rendered in the
+   * convergence block so the judge can see when it is about to reject what it
+   * itself prescribed (anti flip-flop).
+   */
+  priorSuggestedFixes?: string[];
+  /**
+   * Findings the judge already verified as resolved in earlier verdicts —
+   * rendered so they are never re-reported.
+   */
+  priorResolvedGaps?: string[];
   timeoutMs?: number;
 }
 
@@ -157,6 +179,24 @@ export function parsePhaseDocQualityVerdictPayload(
   const draftFaults = pickStrings("draftFaults");
   const okIsBool = typeof asObj.ok === "boolean";
   const ok = okIsBool ? asObj.ok : false;
+  // Optional per-gap section attribution (section-scoped repair). Entries
+  // whose gap is not one of the verdict's own gaps are dropped — the repair
+  // splice must never key off an invented gap.
+  const gapSet = new Set(gaps);
+  const gapsDetailed = Array.isArray(asObj.gapsDetailed)
+    ? (asObj.gapsDetailed as unknown[])
+        .map((raw) => {
+          const entry = (raw && typeof raw === "object" ? raw : {}) as Record<
+            string,
+            unknown
+          >;
+          const gap = typeof entry.gap === "string" ? entry.gap : "";
+          const section =
+            typeof entry.section === "string" ? entry.section.trim() : "";
+          return gapSet.has(gap) && section ? { gap, section } : null;
+        })
+        .filter((e): e is { gap: string; section: string } => e !== null)
+    : [];
   return PhaseDocQualityVerdictSchema.parse({
     ok,
     gaps:
@@ -169,6 +209,7 @@ export function parsePhaseDocQualityVerdictPayload(
     resolvedGaps,
     researchFaults,
     draftFaults,
+    gapsDetailed,
   });
 }
 
@@ -178,22 +219,53 @@ export function parsePhaseDocQualityVerdictPayload(
  * can always find one more hypothetical issue prevents the loop from ever
  * passing (phase-197 pattern). `docLabel` names the judged artifact so the
  * same pressure applies to the research and phase-doc judges.
+ *
+ * `priorContext.suggestedFixes` / `priorContext.resolvedGaps` show the judge
+ * its OWN earlier prescriptions and confirmations, so it can see a flip-flop
+ * before emitting it (rejecting what it prescribed, or re-opening a finding
+ * it already verified as resolved).
  */
 export function formatPriorGapsConvergenceBlock(
   priorGaps: string[],
   docLabel: string = "PHASE.md",
+  priorContext?: { suggestedFixes?: string[]; resolvedGaps?: string[] },
 ): string {
-  const gaps = priorGaps.filter((g) => g.trim().length > 0).slice(0, 12);
-  if (gaps.length === 0) return "";
+  const gaps = priorGaps.filter((g) => g.trim().length > 0).slice(0, 20);
+  const fixes = (priorContext?.suggestedFixes ?? [])
+    .filter((g) => g.trim().length > 0)
+    .slice(0, 12);
+  const resolved = (priorContext?.resolvedGaps ?? [])
+    .filter((g) => g.trim().length > 0)
+    .slice(0, 12);
+  if (gaps.length === 0 && fixes.length === 0 && resolved.length === 0) {
+    return "";
+  }
   const fatalExample =
     docLabel === "PHASE.md"
       ? "the phase cannot pass as written — a check targets a MISSING path, a check fails under a reasonable correct implementation, a required section is missing or placeholder, or the draft contradicts RESEARCH.md / the Change Intent"
       : "the research cannot support drafting as written — a required section is missing or placeholder, a claimed repo path/fact is fabricated, or the doc contradicts the Change Intent";
   return [
     "Prior review context (convergence rules apply):",
-    `You already rejected an earlier draft of this ${docLabel} with these gaps:`,
-    ...gaps.map((g, i) => `${i + 1}. ${g}`),
-    "The draft was rewritten to address them. Convergence rules:",
+    ...(gaps.length
+      ? [
+          `You already rejected an earlier draft of this ${docLabel} with these gaps:`,
+          ...gaps.map((g, i) => `${i + 1}. ${g}`),
+          "The draft was rewritten to address them.",
+        ]
+      : []),
+    ...(fixes.length
+      ? [
+          "You yourself prescribed these fixes in earlier verdicts — never reject the draft for following your own prescription:",
+          ...fixes.map((g, i) => `F${i + 1}. ${g}`),
+        ]
+      : []),
+    ...(resolved.length
+      ? [
+          "You already verified these findings as RESOLVED — never re-report them:",
+          ...resolved.map((g, i) => `R${i + 1}. ${g}`),
+        ]
+      : []),
+    "Convergence rules:",
     "- First verify each prior gap against the new draft: if it is still present, report it again in gaps[] (same or sharper wording).",
     "- If a prior gap is fixed, list it VERBATIM in resolvedGaps[]. Never re-report a resolved gap, and never carry it forward.",
     `- Report a NEW gap (one you did not raise before) only when it is objectively fatal: ${fatalExample}.`,
@@ -241,7 +313,10 @@ export async function judgePhaseDocQualityViaLlm(
       opts.researchMandatedTokensBlock ? opts.researchMandatedTokensBlock : "",
       "",
       "",
-      formatPriorGapsConvergenceBlock(opts.priorGaps ?? []),
+      formatPriorGapsConvergenceBlock(opts.priorGaps ?? [], "PHASE.md", {
+        suggestedFixes: opts.priorSuggestedFixes,
+        resolvedGaps: opts.priorResolvedGaps,
+      }),
       "",
       "PHASE.md excerpt (Scope / Success Criteria / Automated Checks / Blueprint Deltas):",
       clip(opts.phaseDocExcerpt ?? "", PLANNING_JUDGE_EXCERPT_CHARS),

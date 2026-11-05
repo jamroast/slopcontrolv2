@@ -123,8 +123,12 @@ import {
   writeDiagnosis,
   writeDiagnosisWithLedger,
   resetPhaseResearchReruns,
+  recordPhasePlanningAttempt,
+  resetPhasePlanningBudget,
   sha256Hex,
   type PersistedDiagnosis,
+  type PlanningGapContradiction,
+  type PlanningDeadlockReason,
   buildPlanningFailureDiagnosis,
   buildPlanningRevisionFailureDiagnosis,
   buildPlanningGateBlockedDiagnosis,
@@ -141,9 +145,14 @@ import {
   type RevisionArtifactOutcome,
   readDiagnosis,
   readLatestDiagnosisForPhase,
+  selectDraftRetryIssueSet,
   mergePlanningIssueLedger,
   normalizeGap,
   draftIssuesFingerprint,
+  applyGapIdentityMatches,
+  semanticGapSetFingerprint,
+  mergePlanningContradictions,
+  decidePlanningDeadlock,
   clearPhaseDiagnosis,
   clearRunDiagnosis,
   deleteRunDiagnosis,
@@ -346,6 +355,8 @@ import {
   judgeResearchEngagementViaLlm,
   judgeResearchQualityViaLlm,
   judgePhaseDocQualityViaLlm,
+  matchPlanningGapsViaLlm,
+  arbitratePlanningGapsViaLlm,
   judgeMarketingQualityViaLlm,
   classifyMarketingStartIntentViaLlm,
   classifyMarketingContinueIntentViaLlm,
@@ -367,6 +378,7 @@ import { runMarketingLoopGenerate } from "./marketing-generate.js";
 import {
   formatJudgeFeedbackBlock,
   isPlanningJudgeInfraIssue,
+  PlanningJudgeInfraError,
   MAX_PLANNING_JUDGE_RETRIES,
   mergeFaultLegs,
   phaseQualityRetryPrompt,
@@ -390,6 +402,10 @@ import {
   runBoundedCriticLoop,
   resolvePlanningBudget,
   planningBudgetExhaustedDetail,
+  faultSectionsFromVerdict,
+  splicePhaseDocSections,
+  phaseQualitySectionRepairPrompt,
+  type CriticLoopReconcileResult,
   type CorrectedFact,
   type PlanningBudget,
 } from "./planning-pipeline.js";
@@ -2709,6 +2725,8 @@ function tryBindResearchQualityJudge(
   phaseDescription: string;
   researchExcerpt: string;
   priorGaps?: string[];
+  priorSuggestedFixes?: string[];
+  priorResolvedGaps?: string[];
 }) => ReturnType<typeof judgeResearchQualityViaLlm>) | null {
   const ep = resolved ?? resolvePlanningJudgeEndpoint(registry);
   if (!ep) return null;
@@ -2720,6 +2738,8 @@ function tryBindResearchQualityJudge(
       phaseDescription: input.phaseDescription,
       researchExcerpt: input.researchExcerpt,
       priorGaps: input.priorGaps,
+      priorSuggestedFixes: input.priorSuggestedFixes,
+      priorResolvedGaps: input.priorResolvedGaps,
     });
 }
 
@@ -2764,6 +2784,8 @@ function tryBindPhaseDocQualityJudge(
   verifiedGrepTokensBlock?: string;
   researchMandatedTokensBlock?: string;
   priorGaps?: string[];
+  priorSuggestedFixes?: string[];
+  priorResolvedGaps?: string[];
 }) => ReturnType<typeof judgePhaseDocQualityViaLlm>) | null {
   const ep = resolved ?? resolvePlanningJudgeEndpoint(registry);
   if (!ep) return null;
@@ -2782,10 +2804,233 @@ function tryBindPhaseDocQualityJudge(
       checkRulesBlock: opts?.checkRulesBlock,
       hasTestServices: opts?.hasTestServices,
       priorGaps: input.priorGaps,
+      priorSuggestedFixes: input.priorSuggestedFixes,
+      priorResolvedGaps: input.priorResolvedGaps,
     });
 }
 
-/** Bind the LLM research-engagement judge to the classification role; null when unbound. */
+/** Bind the planning gap reconciler (semantic identity classifier). */
+function tryBindPlanningGapMatcher(
+  registry: LlmRegistry,
+  resolved?: { endpoint: import("@slopcontrol/types").LlmEndpoint; modelId?: string },
+): ((input: {
+  priorGaps: string[];
+  priorResolvedGaps?: string[];
+  priorSuggestedFixes?: string[];
+  groundTruthFacts?: string[];
+  newGaps: string[];
+  docLabel?: string;
+}) => ReturnType<typeof matchPlanningGapsViaLlm>) | null {
+  const ep = resolved ?? resolvePlanningJudgeEndpoint(registry);
+  if (!ep) return null;
+  return (input) =>
+    matchPlanningGapsViaLlm({
+      endpoint: ep.endpoint,
+      modelId: ep.modelId,
+      priorGaps: input.priorGaps,
+      priorResolvedGaps: input.priorResolvedGaps,
+      priorSuggestedFixes: input.priorSuggestedFixes,
+      groundTruthFacts: input.groundTruthFacts,
+      newGaps: input.newGaps,
+      docLabel: input.docLabel,
+    });
+}
+
+/**
+ * Bind the rejection arbiter to the FALLBACK endpoint — an independent second
+ * judgement. Never the primary endpoint: arbitrating oneself is no arbiter.
+ * Null when no fallback is configured (callers then keep everything binding
+ * and count unarbitrated contradictions toward the planning deadlock).
+ */
+function tryBindPlanningArbiter(
+  registry: LlmRegistry,
+  resolved?: { endpoint: import("@slopcontrol/types").LlmEndpoint; modelId?: string },
+): ((input: {
+  docLabel?: string;
+  docExcerpt: string;
+  evidenceBlocks?: string[];
+  contested: Array<{ gap: string; conflictsWith?: string }>;
+}) => ReturnType<typeof arbitratePlanningGapsViaLlm>) | null {
+  const ep = resolved ?? resolvePlanningJudgeFallback(registry);
+  if (!ep) return null;
+  return (input) =>
+    arbitratePlanningGapsViaLlm({
+      endpoint: ep.endpoint,
+      modelId: ep.modelId,
+      docLabel: input.docLabel,
+      docExcerpt: input.docExcerpt,
+      evidenceBlocks: input.evidenceBlocks,
+      contested: input.contested,
+    });
+}
+
+/**
+ * Cross-leg planning gap memory for one phase: semantic identities (breaker),
+ * the contradiction ledger (deadlock), the latest contested set (audit), and
+ * the judge's own prior fixes/resolved findings (anti flip-flop context).
+ * Seeded from the phase diagnosis; persisted back on failure diagnoses.
+ */
+interface PlanningGapMemory {
+  identities: Record<string, string>;
+  contradictions: PlanningGapContradiction[];
+  contested: string[];
+  latestSuggestedFixes: string[];
+  latestResolvedGaps: string[];
+}
+
+function seedPlanningGapMemory(
+  diagnosis: PersistedDiagnosis | null,
+): PlanningGapMemory {
+  return {
+    identities: { ...(diagnosis?.gapIdentities ?? {}) },
+    contradictions: [...(diagnosis?.contradictions ?? [])],
+    contested: [...(diagnosis?.contestedRejections ?? [])],
+    latestSuggestedFixes: [...(diagnosis?.latestSuggestedFixes ?? [])],
+    latestResolvedGaps: [...(diagnosis?.latestResolvedGaps ?? [])],
+  };
+}
+
+/** Max consecutive reconciler infra failures before failing closed. */
+const PLANNING_GAP_MATCHER_MAX_INFRA_FAILURES = 2;
+
+/**
+ * Build the critic-loop `reconcileGaps` hook: semantic match of every new
+ * verdict gap against the prior ledger + judge's own fixes/resolved findings
+ * + deterministic ground truth, then arbitration of repeated/contradicted
+ * findings by the independent endpoint. Reworded findings inherit one
+ * canonical identity (breaker); non-reproduced findings are excluded from
+ * the binding set (logged + persisted, never silent); unarbitrated
+ * contradictions count toward the planning deadlock.
+ */
+function buildPlanningGapReconciler(input: {
+  leg: "draft" | "research";
+  memory: PlanningGapMemory;
+  matcher: ReturnType<typeof tryBindPlanningGapMatcher>;
+  arbiter: ReturnType<typeof tryBindPlanningArbiter>;
+  docLabel: string;
+  /** Current judged document (arbiter reads it). */
+  docExcerpt: () => string;
+  /** Deterministic ground-truth fact lines (check targets, verified tokens). */
+  groundTruthFacts: () => string[];
+  /** Deterministic evidence blocks for the arbiter. */
+  evidenceBlocks: () => string[];
+  log: (line: string) => void;
+}): (priorGaps: string[], verdict: { gaps: string[] }) => Promise<CriticLoopReconcileResult> {
+  let matcherInfraFailures = 0;
+  return async (priorGaps, verdict) => {
+    if (!input.matcher) {
+      return { gaps: verdict.gaps };
+    }
+    let match: Awaited<ReturnType<typeof matchPlanningGapsViaLlm>>;
+    try {
+      match = await input.matcher({
+        priorGaps,
+        priorResolvedGaps: input.memory.latestResolvedGaps,
+        priorSuggestedFixes: input.memory.latestSuggestedFixes,
+        groundTruthFacts: input.groundTruthFacts(),
+        newGaps: verdict.gaps,
+        docLabel: input.docLabel,
+      });
+      matcherInfraFailures = 0;
+    } catch (error) {
+      // Fail closed, but bounded: a transient classifier failure degrades one
+      // verdict to legacy behaviour; persistent failure surfaces as judge
+      // infra (never a silent permanent "all gaps are new" fallback, which
+      // would disable the breaker exactly when the loop needs it).
+      matcherInfraFailures += 1;
+      if (matcherInfraFailures >= PLANNING_GAP_MATCHER_MAX_INFRA_FAILURES) {
+        throw new PlanningJudgeInfraError(error);
+      }
+      input.log(
+        `--- Planning gap reconciler failed (${matcherInfraFailures}/${PLANNING_GAP_MATCHER_MAX_INFRA_FAILURES}); unreconciled verdict ---`,
+      );
+      return { gaps: verdict.gaps };
+    }
+
+    // Semantic identities: reworded duplicates share the matched prior's id.
+    input.memory.identities = applyGapIdentityMatches(
+      input.memory.identities,
+      match.matches.map((m) => ({
+        gap: m.gap,
+        ...(m.verdict === "same" && m.matchesPrior
+          ? { matchesGap: m.matchesPrior.text }
+          : {}),
+      })),
+    );
+
+    const contradicted = match.matches.filter((m) => m.verdict === "contradicts");
+    const repeated =
+      priorGaps.length > 0
+        ? match.matches.filter((m) => m.verdict === "same")
+        : [];
+    const candidates = [...contradicted, ...repeated];
+    let contestedOut: string[] = [];
+    let arbitrationFailed = false;
+    if (candidates.length > 0 && input.arbiter) {
+      try {
+        const result = await input.arbiter({
+          docLabel: input.docLabel,
+          docExcerpt: input.docExcerpt(),
+          evidenceBlocks: input.evidenceBlocks(),
+          contested: candidates.map((m) => ({
+            gap: m.gap,
+            ...(m.matchesPrior ? { conflictsWith: m.matchesPrior.text } : {}),
+          })),
+        });
+        contestedOut = result.verdicts
+          .filter((v) => !v.reproduced)
+          .map((v) => v.gap);
+        if (contestedOut.length > 0) {
+          input.log(
+            `--- Rejection arbiter excluded ${contestedOut.length} non-reproduced gap(s) ---\n${contestedOut
+              .map((gap) => `- ${gap}`)
+              .join("\n")}`,
+          );
+        }
+      } catch (error) {
+        // Fail closed: an unreadable arbiter excludes nothing — every
+        // candidate stays binding and contradictions count as unarbitrated.
+        arbitrationFailed = true;
+        input.log(
+          `--- Rejection arbiter failed; contested gaps stay binding (${formatLlmErrorForLog(error)}) ---`,
+        );
+      }
+    }
+    // Unarbitrated contradictions feed the deadlock ledger. Arbitrated-and-
+    // reproduced contradictions are binding faults like any other; arbitrated-
+    // and-excluded ones are already recorded in the contested audit trail.
+    if (contradicted.length > 0 && (!input.arbiter || arbitrationFailed)) {
+      const sourceByKind: Record<string, PlanningGapContradiction["source"]> = {
+        resolved: "resolved-gap",
+        fix: "suggested-fix",
+        fact: "ground-truth",
+        open: "prior-gap",
+      };
+      input.memory.contradictions = mergePlanningContradictions(
+        input.memory.contradictions,
+        contradicted.map((m) => ({
+          gap: m.gap,
+          conflictsWith: m.matchesPrior?.text ?? "(unspecified)",
+          source: sourceByKind[m.matchesPrior?.kind ?? "open"] ?? "prior-gap",
+          ...(m.note ? { note: m.note } : {}),
+          leg: input.leg,
+          at: new Date().toISOString(),
+        })),
+      );
+      input.log(
+        `--- Planning judge self-contradiction(s) detected (${contradicted.length}, unarbitrated) ---\n${contradicted
+          .map((m) => `- ${m.gap}`)
+          .join("\n")}`,
+      );
+    }
+    input.memory.contested = contestedOut;
+    const contestedSet = new Set(contestedOut);
+    return {
+      gaps: verdict.gaps.filter((gap) => !contestedSet.has(gap)),
+      contested: contestedOut,
+    };
+  };
+}
 function tryBindResearchEngagementJudge(
   registry: LlmRegistry,
 ): ResearchEngagementJudgeFn | null {
@@ -2927,6 +3172,87 @@ export class ChangeOrchestrator {
       },
     });
     return path;
+  }
+
+  /**
+   * Planning deadlock escalation: persist a `planning-deadlock` diagnosis
+   * (open ledger + contradiction set + contested audit trail + cumulative
+   * budget state), mark the phase blocked, and return the blocked stage.
+   * The operator surface for this kind steers AWAY from blind retry_draft —
+   * see buildPlanningFailureDiagnosis' deadlock operatorActions.
+   */
+  private persistPlanningDeadlockDiagnosis(input: {
+    project: Project;
+    phase: Phase;
+    run: Run;
+    reason: PlanningDeadlockReason;
+    detail: string;
+    gapMemory: PlanningGapMemory;
+    planningAttempts: number;
+    planningStartedAt: string;
+    /**
+     * The failure set that TRIGGERED this deadlock (authoritative `issues`
+     * on the diagnosis). Without it an informed retry's reconciler sees an
+     * empty prior set — every finding mints a fresh identity and the
+     * semantic breaker restarts from zero across the deadlock boundary.
+     */
+    currentIssues?: string[];
+    openIssues?: string[];
+    researchIssues?: string[];
+    draftIssues?: string[];
+  }): RunStage {
+    const { project, phase, run, gapMemory } = input;
+    const contradictionLines = gapMemory.contradictions
+      .slice(0, 12)
+      .map(
+        (c) =>
+          `- JUDGE CONTRADICTION (${c.source}): ${c.gap} ⟂ conflicts with: ${c.conflictsWith}`,
+      );
+    const detail = [
+      `PLANNING DEADLOCK (${input.reason}): ${input.detail}`,
+      "The planning loop failed to learn from repeated judgements — surface the impasse to the operator instead of retrying.",
+      ...(contradictionLines.length
+        ? ["", "Judge contradiction set:", ...contradictionLines]
+        : []),
+      ...(gapMemory.contested.length
+        ? [
+            "",
+            "Contested rejections (arbiter did not reproduce, latest verdict):",
+            ...gapMemory.contested.slice(0, 12).map((g) => `- ${g}`),
+          ]
+        : []),
+    ].join("\n");
+    log(project, run, `--- ${detail.split("\n")[0]} ---`);
+    writePhaseStatus(project.rootPath, phase.id, "blocked");
+    this.persistDiagnosis(
+      project,
+      run,
+      buildPlanningFailureDiagnosis({
+        stage: "draft",
+        title: `Planning deadlock (${input.reason})`,
+        detail,
+        phaseId: phase.id,
+        runId: run.id,
+        kind: "planning-deadlock",
+        ...(input.currentIssues?.length
+          ? { issues: input.currentIssues }
+          : input.openIssues?.length
+            ? { issues: input.openIssues }
+            : {}),
+        openIssues: input.openIssues ?? [],
+        researchIssues: input.researchIssues ?? [],
+        draftIssues: input.draftIssues ?? [],
+        gapIdentities: gapMemory.identities,
+        contradictions: gapMemory.contradictions,
+        contestedRejections: gapMemory.contested,
+        latestSuggestedFixes: gapMemory.latestSuggestedFixes,
+        latestResolvedGaps: gapMemory.latestResolvedGaps,
+        planningAttempts: input.planningAttempts,
+        planningStartedAt: input.planningStartedAt,
+      }),
+      phase.id,
+    );
+    return "blocked";
   }
 
   /**
@@ -6038,11 +6364,19 @@ ${message.trim()}`;
     planningBudget?: PlanningBudget;
     /** Wall-clock deadline shared with the enclosing planning loop. */
     planningDeadlineMs?: number;
+    /**
+     * Shared cross-leg gap memory. When present, research-leg rejections get
+     * the same semantic reconciliation (breaker identity + arbitration +
+     * contradiction ledger) as the draft leg.
+     */
+    gapMemory?: PlanningGapMemory;
   }): Promise<{
     ok: boolean;
     judgeInfraFailed?: boolean;
     budgetExhausted?: boolean;
     gaps?: string[];
+    /** Final rejection was contested away by arbitration (pass with note). */
+    contested?: string[];
   }> {
     const { project, phase, run, description, intentBlock } = input;
     const planningBudget = input.planningBudget ?? resolvePlanningBudget();
@@ -6063,6 +6397,34 @@ ${message.trim()}`;
     const fallbackJudge = fallbackResolved
       ? tryBindResearchQualityJudge(this.ctx.registry, fallbackResolved)
       : null;
+    // Research-leg reconciler: same semantic identity + arbitration machinery
+    // as the draft leg. No deterministic ground truth exists for prose
+    // research, so only judge self-consistency (prior fixes/resolved/open)
+    // anchors contradiction detection.
+    const researchReconcile = input.gapMemory
+      ? buildPlanningGapReconciler({
+          leg: "research",
+          memory: input.gapMemory,
+          matcher: tryBindPlanningGapMatcher(
+            this.ctx.registry,
+            primaryResolved ?? undefined,
+          ),
+          arbiter: tryBindPlanningArbiter(
+            this.ctx.registry,
+            fallbackResolved ?? undefined,
+          ),
+          docLabel: "RESEARCH.md",
+          docExcerpt: () =>
+            clipSharedDoc(
+              "RESEARCH.md",
+              readResearch(project.rootPath, phase.id),
+              `.slopcontrol/phases/${phase.id}/RESEARCH.md`,
+            ),
+          groundTruthFacts: () => [],
+          evidenceBlocks: () => [],
+          log: (line) => log(project, run, line),
+        })
+      : undefined;
 
     const researchPath = `.slopcontrol/phases/${phase.id}/RESEARCH.md`;
     const researchDate = new Date().toISOString().slice(0, 10);
@@ -6091,6 +6453,10 @@ ${message.trim()}`;
             `.slopcontrol/phases/${phase.id}/RESEARCH.md`,
           ),
           priorGaps: judgePriorGaps,
+          // Anti flip-flop: the judge sees its own prescribed fixes and the
+          // findings it already verified as resolved.
+          priorSuggestedFixes: input.gapMemory?.latestSuggestedFixes,
+          priorResolvedGaps: input.gapMemory?.latestResolvedGaps,
         };
         return callPlanningJudgeWithInfraRetry(
           () => judge(judgeInput),
@@ -6103,6 +6469,26 @@ ${message.trim()}`;
           },
         );
       },
+      ...(researchReconcile
+        ? {
+            reconcileGaps: researchReconcile,
+            onVerdict: (verdict: ResearchQualityVerdict) => {
+              const memory = input.gapMemory;
+              if (!memory) return;
+              if (verdict.suggestedFixes?.length) {
+                memory.latestSuggestedFixes = verdict.suggestedFixes;
+              }
+              if (verdict.resolvedGaps?.length) {
+                memory.latestResolvedGaps = [
+                  ...new Set([
+                    ...memory.latestResolvedGaps,
+                    ...verdict.resolvedGaps,
+                  ]),
+                ];
+              }
+            },
+          }
+        : {}),
       shouldEscalate: () =>
         !input.allowLegRetry ? "leg-retry-disabled" : null,
       onResolvedGaps: (resolvedGaps) =>
@@ -6155,7 +6541,20 @@ ${message.trim()}`;
         judgeFeedbackOverride = undefined;
       },
     });
-    if (outcome.kind === "passed") return { ok: true };
+    if (outcome.kind === "passed") {
+      // Pass with note when arbitration contested the final rejection away —
+      // logged by the caller path, never silent.
+      if (outcome.contested?.length) {
+        log(
+          project,
+          run,
+          `--- Research quality judge passed after arbitration excluded ${outcome.contested.length} non-reproduced gap(s) ---\n${outcome.contested
+            .map((gap) => `- ${gap}`)
+            .join("\n")}`,
+        );
+      }
+      return { ok: true, ...(outcome.contested?.length ? { contested: outcome.contested } : {}) };
+    }
     if (outcome.kind === "judge-error") {
       return {
         ok: false,
@@ -6195,6 +6594,8 @@ ${message.trim()}`;
     planningBudget?: PlanningBudget;
     /** Wall-clock deadline shared with the enclosing self-heal loop. */
     planningDeadlineMs?: number;
+    /** Shared cross-leg gap memory from the enclosing self-heal loop. */
+    gapMemory?: PlanningGapMemory;
   }): Promise<boolean> {
     const intent = await ensureChangeIntentAsync(
       input.project.rootPath,
@@ -6281,6 +6682,7 @@ Phase id: ${input.phase.id}`;
       allowLegRetry: true,
       planningBudget: input.planningBudget,
       planningDeadlineMs: input.planningDeadlineMs,
+      ...(input.gapMemory ? { gapMemory: input.gapMemory } : {}),
     });
     if (!gate.ok) {
       this.persistDiagnosis(
@@ -6303,6 +6705,17 @@ Phase id: ${input.phase.id}`;
               ? "research-judge-infra"
               : "research-quality",
           faultLeg: "research",
+          // Keep the cross-leg memory visible on research-leg failures too —
+          // the next retry's seed + the breaker depend on it.
+          ...(input.gapMemory
+            ? {
+                gapIdentities: input.gapMemory.identities,
+                contradictions: input.gapMemory.contradictions,
+                contestedRejections: input.gapMemory.contested,
+                latestSuggestedFixes: input.gapMemory.latestSuggestedFixes,
+                latestResolvedGaps: input.gapMemory.latestResolvedGaps,
+              }
+            : {}),
         }),
         input.phase.id,
       );
@@ -6342,6 +6755,45 @@ Phase id: ${input.phase.id}`;
     // Wall-clock budget for the whole phase loop, checked at round tops and
     // threaded into the quality critic loops (checked at their boundaries).
     const planningDeadlineMs = Date.now() + planningBudget.wallClockMs;
+    // ONE cumulative planning attempt for the whole self-heal entry (per-round
+    // draftPhase calls pass countPlanningAttempt:false), plus the shared
+    // cross-leg gap memory: semantic breaker identities, the contradiction
+    // ledger, and the judge's own prior fixes/resolved findings span legs
+    // and rounds — this is what lets the loop LEARN from judgements.
+    const loopGapMemory = seedPlanningGapMemory(
+      readLatestDiagnosisForPhase(project.rootPath, phase.id),
+    );
+    const recorded = recordPhasePlanningAttempt(project.rootPath, phase.id);
+    let loopPlanningAttempts =
+      recorded?.planningAttempts ??
+      (readLatestDiagnosisForPhase(project.rootPath, phase.id)
+        ?.planningAttempts ?? 0) + 1;
+    let loopPlanningStartedAt =
+      recorded?.planningStartedAt ?? new Date().toISOString();
+    {
+      const loopEntryDeadlock = decidePlanningDeadlock({
+        planningAttempts: loopPlanningAttempts,
+        planningStartedAt: loopPlanningStartedAt,
+        contradictionCount: loopGapMemory.contradictions.length,
+        budget: planningBudget,
+      });
+      if (loopEntryDeadlock.deadlocked) {
+        const prev = readLatestDiagnosisForPhase(project.rootPath, phase.id);
+        return this.persistPlanningDeadlockDiagnosis({
+          project,
+          phase,
+          run,
+          reason: loopEntryDeadlock.reason,
+          detail: loopEntryDeadlock.detail,
+          gapMemory: loopGapMemory,
+          planningAttempts: loopPlanningAttempts,
+          planningStartedAt: loopPlanningStartedAt,
+          openIssues: prev?.openIssues ?? prev?.issues ?? [],
+          researchIssues: prev?.researchIssues ?? [],
+          draftIssues: prev?.draftIssues ?? [],
+        });
+      }
+    }
     let faultLeg: PlanningFaultLeg = input.resume?.faultLeg ?? "none";
     let priorGateFingerprints: string[] = [];
     let intentReclassified = false;
@@ -6376,6 +6828,29 @@ Phase id: ${input.phase.id}`;
     }
 
     for (let round = 0; round < planningBudget.selfHealRounds; round++) {
+      // Cumulative deadlock re-check at round tops: contradictions accrue
+      // across legs/rounds (the entry check cannot see in-loop growth).
+      const roundDeadlock = decidePlanningDeadlock({
+        planningAttempts: loopPlanningAttempts,
+        planningStartedAt: loopPlanningStartedAt,
+        contradictionCount: loopGapMemory.contradictions.length,
+        budget: planningBudget,
+      });
+      if (roundDeadlock.deadlocked) {
+        return this.persistPlanningDeadlockDiagnosis({
+          project,
+          phase,
+          run,
+          reason: roundDeadlock.reason,
+          detail: roundDeadlock.detail,
+          gapMemory: loopGapMemory,
+          planningAttempts: loopPlanningAttempts,
+          planningStartedAt: loopPlanningStartedAt,
+          openIssues: this.planningGateOutcome.openIssues ?? [],
+          researchIssues: this.planningGateOutcome.researchIssues ?? [],
+          draftIssues: this.planningGateOutcome.draftIssues ?? [],
+        });
+      }
       if (Date.now() >= planningDeadlineMs) {
         // Wall-clock exhausted — same unified shape as the research budget:
         // carry the accumulated ledger so the operator sees WHAT was
@@ -6527,6 +7002,7 @@ Phase id: ${input.phase.id}`;
             feedback,
             planningBudget,
             planningDeadlineMs,
+            gapMemory: loopGapMemory,
           });
           if (!researchOk) return "failed";
           const researchDoc = readResearch(project.rootPath, phase.id);
@@ -6571,9 +7047,15 @@ Phase id: ${input.phase.id}`;
         researchReruns,
         planningBudget,
         planningDeadlineMs,
+        // One attempt was counted at loop entry; legs share the memory.
+        countPlanningAttempt: false,
+        gapMemory: loopGapMemory,
       });
 
       if (stage === "in_review") return "in_review";
+      // Deadlock surfaced mid-loop (entry / failure-time recheck): the
+      // phase is blocked with a planning-deadlock diagnosis — never re-loop.
+      if (stage === "blocked") return "blocked";
 
       const outcome = this.planningGateOutcome;
       const gateFp = planningGateIssueFingerprint(outcome.issues);
@@ -6659,6 +7141,9 @@ Phase id: ${input.phase.id}`;
     // Fresh planning run start: reset the research-rerun budget (operator
     // intent). Self-heal internal rounds do NOT route through here.
     resetPhaseResearchReruns(project.rootPath, phase.id);
+    // A fresh research run restarts planning from scratch — the cumulative
+    // planning-deadlock budget (attempts/wall-clock) resets with it.
+    resetPhasePlanningBudget(project.rootPath, phase.id);
     onStage?.("researching");
     slog.info("research", "start", {
       projectId: project.id,
@@ -7246,6 +7731,20 @@ Phase id: ${phase.id}`;
     planningBudget?: PlanningBudget;
     /** Wall-clock deadline shared with the enclosing self-heal loop. */
     planningDeadlineMs?: number;
+    /**
+     * Count this entry as one cumulative planning attempt (cross-retry
+     * deadlock budget). Set by top-level entries (retry_draft direct draft);
+     * the self-heal loop counts once at ITS entry, so its per-round
+     * draftPhase calls pass false.
+     */
+    countPlanningAttempt?: boolean;
+    /**
+     * Shared cross-leg gap memory (identities / contradictions / contested /
+     * judge self-context). Created from the phase diagnosis when omitted —
+     * the self-heal loop passes one instance so research + draft legs learn
+     * from each other within an attempt.
+     */
+    gapMemory?: PlanningGapMemory;
   }): Promise<RunStage> {
     const {
       project,
@@ -7262,6 +7761,47 @@ Phase id: ${phase.id}`;
       input.planningDeadlineMs ?? Date.now() + planningBudget.wallClockMs;
     onStage?.("drafting");
     log(project, run, "--- Drafting PHASE.md ---");
+
+    // Cross-retry planning memory + cumulative deadlock budget. Per-attempt
+    // budgets reset every retry_draft; this envelope spans retries and stops
+    // a judgement impasse from looping for hours (the 228 incident: 13h56m).
+    const priorPhaseDiagnosis = readLatestDiagnosisForPhase(
+      project.rootPath,
+      phase.id,
+    );
+    const gapMemory = input.gapMemory ?? seedPlanningGapMemory(priorPhaseDiagnosis);
+    let planningAttempts = priorPhaseDiagnosis?.planningAttempts ?? 0;
+    let planningStartedAt = priorPhaseDiagnosis?.planningStartedAt;
+    if (input.countPlanningAttempt !== false) {
+      const recorded = recordPhasePlanningAttempt(project.rootPath, phase.id);
+      planningAttempts = recorded?.planningAttempts ?? planningAttempts + 1;
+      planningStartedAt =
+        recorded?.planningStartedAt ??
+        planningStartedAt ??
+        new Date().toISOString();
+    }
+    const entryDeadlock = decidePlanningDeadlock({
+      planningAttempts,
+      planningStartedAt,
+      contradictionCount: gapMemory.contradictions.length,
+      budget: planningBudget,
+    });
+    if (entryDeadlock.deadlocked) {
+      return this.persistPlanningDeadlockDiagnosis({
+        project,
+        phase,
+        run,
+        reason: entryDeadlock.reason,
+        detail: entryDeadlock.detail,
+        gapMemory,
+        planningAttempts,
+        planningStartedAt: planningStartedAt ?? new Date().toISOString(),
+        openIssues:
+          priorPhaseDiagnosis?.openIssues ?? priorPhaseDiagnosis?.issues ?? [],
+        researchIssues: priorPhaseDiagnosis?.researchIssues ?? [],
+        draftIssues: priorPhaseDiagnosis?.draftIssues ?? [],
+      });
+    }
 
     const research = readResearch(project.rootPath, phase.id);
     const researchExcerpt = clipSharedDoc(
@@ -7673,8 +8213,10 @@ ${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, sli
           draftFaults: isJudgeVerdict ? (opts?.draftFaults ?? []) : [],
         },
       );
-      // Draft-gate retry circuit breaker: persist the normalized set of
-      // DRAFT-attributed rejections this verdict produced. An empty (or
+      // Draft-gate retry circuit breaker: persist the SEMANTIC identity set
+      // of DRAFT-attributed rejections this verdict produced. Reworded
+      // rejections map to the same canonical gap ids, so judge phrasing
+      // drift no longer resets the breaker (the 228 incident). An empty (or
       // research-only) split means a draft retry cannot converge, so the
       // breaker stays off. Never key off the cumulative ledger — it accretes
       // judge rewordings and would change the hash every round.
@@ -7682,7 +8224,38 @@ ${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, sli
         latestDraftIssues !== undefined
           ? latestDraftIssues
           : nextSelfHealDraftIssues(detail, opts?.issues);
-      const retryFingerprint = draftIssuesFingerprint(retryIssueSet);
+      const retryFingerprint =
+        Object.keys(gapMemory.identities).length > 0
+          ? semanticGapSetFingerprint(retryIssueSet, gapMemory.identities)
+          : draftIssuesFingerprint(retryIssueSet);
+      // Deadlock recheck at failure time: contradictions accumulate DURING
+      // the critic loop, so the entry check cannot see them. Surface the
+      // impasse instead of writing yet another retryable failure diagnosis.
+      if (!deferFailureDiagnosis) {
+        const failDeadlock = decidePlanningDeadlock({
+          planningAttempts,
+          planningStartedAt,
+          contradictionCount: gapMemory.contradictions.length,
+          budget: planningBudget,
+        });
+        if (failDeadlock.deadlocked) {
+          return this.persistPlanningDeadlockDiagnosis({
+            project,
+            phase,
+            run,
+            reason: failDeadlock.reason,
+            detail: failDeadlock.detail,
+            gapMemory,
+            planningAttempts,
+            planningStartedAt:
+              planningStartedAt ?? new Date().toISOString(),
+            currentIssues: nextSelfHealDraftIssues(detail, opts?.issues),
+            openIssues: ledger.openIssues,
+            researchIssues: ledger.researchIssues,
+            draftIssues: ledger.draftIssues,
+          });
+        }
+      }
       if (deferFailureDiagnosis) {
         this.planningGateOutcome = {
           faultLeg: outcomeFaultLeg,
@@ -7727,6 +8300,23 @@ ${clipDraftResearch(research, `.slopcontrol/phases/${phase.id}/RESEARCH.md`, sli
           ...(retryFingerprint
             ? { draftIssuesFingerprint: retryFingerprint }
             : {}),
+          // Breaker continuity across failure rewrites: when this failure's
+          // fingerprint matches the gate-recorded one, the builder carries
+          // the accumulated retryCount forward (else every round resets to
+          // 0 and the 2-strike breaker can never escalate).
+          priorRetryFingerprint: prevDiagnosis?.retryFingerprint,
+          priorRetryCount: prevDiagnosis?.retryCount,
+          // Cross-retry planning memory: semantic gap identities (breaker),
+          // contradiction + contested ledgers (deadlock / audit), the judge's
+          // own fixes + resolved findings (anti flip-flop), and the
+          // cumulative attempt budget.
+          gapIdentities: gapMemory.identities,
+          contradictions: gapMemory.contradictions,
+          contestedRejections: gapMemory.contested,
+          latestSuggestedFixes: gapMemory.latestSuggestedFixes,
+          latestResolvedGaps: gapMemory.latestResolvedGaps,
+          planningAttempts,
+          ...(planningStartedAt ? { planningStartedAt } : {}),
           faultLeg:
             outcomeFaultLeg === "none" ? undefined : outcomeFaultLeg,
         }),
@@ -8081,6 +8671,132 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
                 ...(resolved.alignIssues ?? []),
                 ...intentIssues,
               ];
+              // Semantic breaker for the Change Intent gate: the intent judge
+              // rewords the same findings on every retry_draft (the phase-228
+              // loop, one gate earlier than the quality judge), defeating the
+              // literal-text breaker. Map the findings onto canonical gap
+              // identities so the persisted fingerprint stays stable across
+              // rewordings. Fail closed to the literal fingerprint when the
+              // reconciler is unbound or errors — never silently skip.
+              const intentGapMatcher = tryBindPlanningGapMatcher(
+                this.ctx.registry,
+              );
+              if (intentGapMatcher) {
+                try {
+                  // The intent findings embed a shifting "Suggested fix (LLM
+                  // judge): …" prescription. The matcher must compare FAULT
+                  // CORES (the suffix changes every round and drowns the
+                  // match), while identity keys stay on the FULL texts so the
+                  // server-side breaker fingerprint resolves them.
+                  const stripEmbeddedFix = (s: string) =>
+                    s.split(/\n\s*Suggested fix \(LLM judge\):/)[0]!.trim();
+                  const embeddedFixes = intentIssues
+                    .map((s) =>
+                      s.match(/\n\s*Suggested fix \(LLM judge\):([\s\S]*)$/),
+                    )
+                    .filter((m): m is RegExpMatchArray => m !== null)
+                    .map((m) => m[1]!.trim())
+                    .filter(Boolean);
+                  // Priors must be the prior failure's RAW issue texts (the
+                  // identity map keys are punctuation-stripped normalizations
+                  // — matching against them blurs the demanded-fix comparison
+                  // and the reconciler mints duplicate ids for rewordings).
+                  const intentPriors = selectDraftRetryIssueSet(
+                    readLatestDiagnosisForPhase(project.rootPath, phase.id) ??
+                      {},
+                  );
+                  const fullNewByCore = new Map<string, string>();
+                  for (const full of intentGateIssues) {
+                    const core = stripEmbeddedFix(full);
+                    if (!fullNewByCore.has(core)) fullNewByCore.set(core, full);
+                  }
+                  const fullPriorByCore = new Map<string, string>();
+                  for (const full of intentPriors) {
+                    const core = stripEmbeddedFix(full);
+                    if (!fullPriorByCore.has(core))
+                      fullPriorByCore.set(core, full);
+                  }
+                  const match = await intentGapMatcher({
+                    priorGaps: intentPriors.map(stripEmbeddedFix),
+                    priorResolvedGaps: gapMemory.latestResolvedGaps,
+                    priorSuggestedFixes: gapMemory.latestSuggestedFixes,
+                    newGaps: intentGateIssues.map(stripEmbeddedFix),
+                    docLabel: "PHASE.md (Change Intent gate)",
+                  });
+                  gapMemory.identities = applyGapIdentityMatches(
+                    gapMemory.identities,
+                    match.matches.map((m) => {
+                      // matchesPrior.text is the STRIPPED core the matcher
+                      // saw; map it back to the FULL prior text so the
+                      // identity lookup hits the map's full-text keys.
+                      const fullPrior = m.matchesPrior
+                        ? (fullPriorByCore.get(m.matchesPrior.text) ??
+                          m.matchesPrior.text)
+                        : undefined;
+                      return {
+                        gap: fullNewByCore.get(m.gap) ?? m.gap,
+                        ...(m.verdict !== "new" && fullPrior
+                          ? { matchesGap: fullPrior }
+                          : {}),
+                      };
+                    }),
+                  );
+                  // Flip-flop ledger: a finding that contradicts the judge's
+                  // own prior prescription / a prior finding counts toward the
+                  // planning deadlock (unarbitrated at this gate — the
+                  // deterministic gate already failed the doc, so there is no
+                  // binding set to exclude from).
+                  const intentContradicted = match.matches.filter(
+                    (m) => m.verdict === "contradicts",
+                  );
+                  if (intentContradicted.length > 0) {
+                    const sourceByKind: Record<
+                      string,
+                      PlanningGapContradiction["source"]
+                    > = {
+                      resolved: "resolved-gap",
+                      fix: "suggested-fix",
+                      fact: "ground-truth",
+                      open: "prior-gap",
+                    };
+                    gapMemory.contradictions = mergePlanningContradictions(
+                      gapMemory.contradictions,
+                      intentContradicted.map((m) => ({
+                        gap: fullNewByCore.get(m.gap) ?? m.gap,
+                        conflictsWith: m.matchesPrior
+                          ? (fullPriorByCore.get(m.matchesPrior.text) ??
+                            m.matchesPrior.text)
+                          : "(unspecified)",
+                        source:
+                          sourceByKind[m.matchesPrior?.kind ?? "open"] ??
+                          "prior-gap",
+                        ...(m.note ? { note: m.note } : {}),
+                        leg: "draft" as const,
+                        at: new Date().toISOString(),
+                      })),
+                    );
+                    log(
+                      project,
+                      run,
+                      `--- Intent-gate self-contradiction(s) detected (${intentContradicted.length}) ---\n${intentContradicted
+                        .map((m) => `- ${fullNewByCore.get(m.gap) ?? m.gap}`)
+                        .join("\n")}`,
+                    );
+                  }
+                  // The embedded prescriptions become the NEXT round's [fix]
+                  // priors — rejecting what the judge itself prescribed is the
+                  // flip-flop the deadlock ledger must be able to name.
+                  if (embeddedFixes.length > 0) {
+                    gapMemory.latestSuggestedFixes = embeddedFixes;
+                  }
+                } catch (error) {
+                  log(
+                    project,
+                    run,
+                    `--- Planning gap reconciler failed at the Change Intent gate; literal breaker fallback (${formatLlmErrorForLog(error)}) ---`,
+                  );
+                }
+              }
               return recoverableDraftFail(intentGateIssues.join("; "), {
                 title: "Draft rejected: Change Intent",
                 kind: "change-intent",
@@ -8299,6 +9015,133 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
       : null;
 
     let phaseDocForQuality = phaseDoc;
+    // Semantic reconciler + independent arbiter: reworded rejections share one
+    // canonical identity (breaker); contested/flip-flopped findings must be
+    // reproduced by the fallback endpoint to stay binding. The deterministic
+    // blocks computed per judgement are shared with the reconciler via these
+    // closures (judge runs first, reconcile immediately after).
+    const primaryResolvedForMatch = resolvePlanningJudgeEndpoint(this.ctx.registry);
+    const gapMatcher = tryBindPlanningGapMatcher(
+      this.ctx.registry,
+      primaryResolvedForMatch ?? undefined,
+    );
+    const gapArbiter = tryBindPlanningArbiter(
+      this.ctx.registry,
+      fallbackResolved ?? undefined,
+    );
+    if (!gapMatcher) {
+      slog.warn("planning", "gap reconciler unbound; semantic breaker disabled", {
+        projectId: project.id,
+        phaseId: phase.id,
+      });
+    }
+    if (!gapArbiter) {
+      slog.warn(
+        "planning",
+        "rejection arbiter unbound (no fallback endpoint); contradictions count unarbitrated",
+        { projectId: project.id, phaseId: phase.id },
+      );
+    }
+    let lastGroundTruthFacts: string[] = [];
+    let lastEvidenceBlocks: string[] = [];
+    const reconcileGaps = buildPlanningGapReconciler({
+      leg: "draft",
+      memory: gapMemory,
+      matcher: gapMatcher,
+      arbiter: gapArbiter,
+      docLabel: "PHASE.md",
+      docExcerpt: () => phaseDocForQuality,
+      groundTruthFacts: () => lastGroundTruthFacts,
+      evidenceBlocks: () => lastEvidenceBlocks,
+      log: (line) => log(project, run, line),
+    });
+    // Section-scoped repair: after two failed splice/gate attempts the loop
+    // stops trying targeted repairs and goes straight to full rewrites.
+    let sectionRepairFailures = 0;
+    /**
+     * One targeted section-repair attempt: the planner rewrites only the
+     * faulted sections as reply text; a deterministic splice swaps exactly
+     * those sections (everything else byte-frozen) and the structural gate
+     * re-validates. Returns true when the spliced doc was accepted.
+     */
+    const attemptTargetedSectionRepair = async (
+      verdict: PhaseDocQualityVerdict,
+      sections: string[],
+      legRetry: number,
+    ): Promise<boolean> => {
+      const feedback = formatJudgeFeedbackBlock({
+        title: "Phase quality judge rejected PHASE.md",
+        gaps: verdict.gaps,
+        suggestedFixes: verdict.suggestedFixes,
+      });
+      const prompt = phaseQualitySectionRepairPrompt({
+        intentBlock,
+        description: clipPromptSection("change-request", phase.description, 4_000),
+        research: clipSharedDoc(
+          "RESEARCH.md",
+          research,
+          `.slopcontrol/phases/${phase.id}/RESEARCH.md`,
+        ),
+        judgeFeedback: feedback,
+        sections,
+        currentDoc: phaseDocForQuality,
+        checkRules: automatedChecksRules,
+        correctedFacts: priorCorrectedFacts,
+        priorJudgeIssues: verdict.gaps,
+      });
+      log(
+        project,
+        run,
+        `--- Targeted section repair (${sections.join(", ")}) — draft leg retry ${legRetry}/${planningBudget.legRetries} ---`,
+      );
+      const reply = await runAgent(
+        this.ctx.agents.phasePlannerAgent,
+        prompt,
+        project.id,
+        `${run.id}-phase-section-repair-${legRetry}`,
+        planningAgentRunOpts(8),
+      );
+      log(project, run, reply);
+      // The contract is reply-text only: strip the completion marker and any
+      // accidental whole-output fence before the deterministic splice.
+      const replacementText = reply
+        .replace(/PHASE_COMPLETE\s*$/, "")
+        .replace(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/, "$1")
+        .trim();
+      const spliced = splicePhaseDocSections({
+        currentDoc: phaseDocForQuality,
+        replacementText,
+        sections,
+      });
+      if (!spliced) {
+        slog.warn(
+          "planning",
+          "targeted section repair missing a required replacement section",
+          { projectId: project.id, phaseId: phase.id, sections },
+        );
+        return false;
+      }
+      const gate = validatePhaseDocForDev(spliced.doc, {
+        projectRoot: project.rootPath,
+        phaseId: phase.id,
+      });
+      if (!gate.ok) {
+        slog.warn(
+          "planning",
+          "targeted section repair output rejected by structural gate",
+          { projectId: project.id, phaseId: phase.id, issues: gate.issues },
+        );
+        return false;
+      }
+      writePhaseDoc(project.rootPath, phase.id, spliced.doc);
+      phaseDocForQuality = spliced.doc;
+      log(
+        project,
+        run,
+        `--- Targeted section repair spliced: ${spliced.replaced.join(", ")} (other sections byte-frozen) ---`,
+      );
+      return true;
+    };
     // Convergence memory: gaps the QUALITY judge already raised — seeded from
     // the persisted phase-quality diagnosis (never structural/shell findings,
     // which the quality judge never judged) and only while RESEARCH.md has not
@@ -8349,9 +9192,11 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
         // Deterministic: which repo paths the Automated Checks target, and
         // whether they exist. Lets the judge distinguish a real missing file
         // from a target RESEARCH simply never mentioned.
-        const checkTargetsBlock = formatCheckTargetsPromptBlock(
-          verifyCheckTargets(project.rootPath, phaseDocForQuality),
+        const checkTargets = verifyCheckTargets(
+          project.rootPath,
+          phaseDocForQuality,
         );
+        const checkTargetsBlock = formatCheckTargetsPromptBlock(checkTargets);
         // One deterministic token pass feeds three judge blocks, partitioning
         // every grep token by grounding: verified-on-disk (positive grounding,
         // so the judge stops failing disk-real tokens RESEARCH never quoted —
@@ -8369,6 +9214,26 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
           grepTokens,
           research,
         );
+        // Share this round's deterministic ground truth with the reconciler:
+        // a gap asserting settled fact (missing file that exists, absent
+        // token that is on disk verbatim) is a contradiction, arbitrated
+        // before it can stay binding.
+        lastGroundTruthFacts = [
+          ...checkTargets
+            .filter((t) => t.exists)
+            .map((t) => `check target exists on disk: ${t.path}`),
+          ...grepTokens
+            .filter((t) => t.found)
+            .map(
+              (t) =>
+                `grep token verified verbatim on disk: ${JSON.stringify(t.token)} in ${t.path}`,
+            ),
+        ];
+        lastEvidenceBlocks = [
+          checkTargetsBlock,
+          verifiedGrepTokensBlock,
+          grepTokenMismatchesBlock,
+        ].filter((block) => block.trim().length > 0);
         const judgeInput = {
           intentBlock,
           phaseDescription: phase.description,
@@ -8387,6 +9252,10 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
           verifiedGrepTokensBlock,
           researchMandatedTokensBlock,
           priorGaps: judgePriorGaps,
+          // Anti flip-flop: the judge sees its own prescribed fixes and the
+          // findings it already verified as resolved.
+          priorSuggestedFixes: gapMemory.latestSuggestedFixes,
+          priorResolvedGaps: gapMemory.latestResolvedGaps,
         };
         return callPlanningJudgeWithInfraRetry(
           () => phaseQualityJudge(judgeInput),
@@ -8403,6 +9272,29 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
         const leg = faultLegFromPhaseQualityVerdict(verdict);
         return leg === "research" || leg === "both" ? leg : null;
       },
+      reconcileGaps,
+      onVerdict: (verdict) => {
+        // Track the judge's own prescriptions + verified-resolved findings so
+        // the next round's convergence block and the reconciler can catch the
+        // judge contradicting itself.
+        if (verdict.suggestedFixes?.length) {
+          gapMemory.latestSuggestedFixes = verdict.suggestedFixes;
+        }
+        if (verdict.resolvedGaps?.length) {
+          gapMemory.latestResolvedGaps = [
+            ...new Set([
+              ...gapMemory.latestResolvedGaps,
+              ...verdict.resolvedGaps,
+            ]),
+          ];
+        }
+      },
+      onReconciled: ({ kept, contested }) =>
+        log(
+          project,
+          run,
+          `--- Gap reconciliation: ${kept.length} binding, ${contested.length} contested-excluded ---`,
+        ),
       onResolvedGaps: (resolvedGaps) =>
         log(
           project,
@@ -8417,6 +9309,25 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
           run,
           `--- Phase quality judge failed (draft leg retry ${legRetry}/${planningBudget.legRetries}) ---`,
         );
+        // Targeted section repair first: rewrite only the faulted sections,
+        // splice deterministically, keep judge-verified sections byte-frozen.
+        // Falls back to a full rewrite when faults span the doc, the section
+        // mapping is unclear, or targeted repair already failed twice.
+        const faultSections = faultSectionsFromVerdict(verdict);
+        if (faultSections && sectionRepairFailures < 2) {
+          const repaired = await attemptTargetedSectionRepair(
+            verdict,
+            faultSections,
+            legRetry,
+          );
+          if (repaired) return;
+          sectionRepairFailures += 1;
+          log(
+            project,
+            run,
+            `--- Targeted section repair failed (${sectionRepairFailures}/2); falling back to full rewrite ---`,
+          );
+        }
         const feedback = formatJudgeFeedbackBlock({
           title: "Phase quality judge rejected PHASE.md",
           gaps: verdict.gaps,
@@ -8466,6 +9377,22 @@ ${clipSharedDoc("RESEARCH.md", research, `.slopcontrol/phases/${phase.id}/RESEAR
         }
       },
     });
+    if (
+      qualityOutcome.kind === "passed" &&
+      qualityOutcome.contested &&
+      qualityOutcome.contested.length > 0
+    ) {
+      // Pass with note: the final rejection was not independently reproduced.
+      // Never silent — the contested set is logged here and persisted on the
+      // next failure/deadlock diagnosis via gapMemory.contested.
+      log(
+        project,
+        run,
+        `--- Phase quality judge passed after arbitration excluded ${qualityOutcome.contested.length} non-reproduced gap(s) ---\n${qualityOutcome.contested
+          .map((gap) => `- ${gap}`)
+          .join("\n")}`,
+      );
+    }
     if (qualityOutcome.kind === "budget-exhausted") {
       return recoverableDraftFail(
         planningBudgetExhaustedDetail({

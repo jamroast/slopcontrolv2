@@ -14,8 +14,11 @@ import {
   readDiagnosis,
   readLatestDiagnosisForPhase,
   decideDraftRetryGate,
+  decidePlanningDeadlockRetryGate,
   DRAFT_RETRY_FINGERPRINT_LIMIT,
   recordPhaseDraftRetryAttempt,
+  resetPhasePlanningBudget,
+  selectDraftRetryIssueSet,
   type PersistedDiagnosis,
   diagnosisForRunStage,
   readVerifyStepsReport,
@@ -1093,13 +1096,7 @@ function isDraftGateDiagnosis(diagnosis: PersistedDiagnosis | null): boolean {
 function persistedDraftIssueSet(
   diagnosis: PersistedDiagnosis | null,
 ): string[] {
-  if (!diagnosis) return [];
-  const issues =
-    Array.isArray(diagnosis.latestDraftIssues) &&
-    diagnosis.latestDraftIssues.length > 0
-      ? diagnosis.latestDraftIssues
-      : (diagnosis.draftIssues ?? diagnosis.issues ?? []);
-  return issues.map((issue) => issue.trim()).filter(Boolean);
+  return diagnosis ? selectDraftRetryIssueSet(diagnosis) : [];
 }
 
 /** Re-run draft only when RESEARCH.md is solid (no research agent). Background job. */
@@ -1122,6 +1119,29 @@ async function executeRetryDraft(
     };
   }
   const priorDiagnosis = readLatestDiagnosisForPhase(project.rootPath, phase.id);
+  // Planning deadlock: the loop failed to learn from repeated judgements
+  // (cumulative attempts/wall-clock exhausted, or an unarbitrated judge
+  // contradiction set). A blind retry_draft (chat auto-retry on failed/
+  // interrupted) is refused — the operator must break the deadlock by
+  // changing an input first. An explicit retry from the blocked surface is
+  // an INFORMED retry: it clears the deadlock budget + breaker.
+  const deadlockGate = decidePlanningDeadlockRetryGate({
+    stage: run.stage,
+    diagnosis: priorDiagnosis,
+  });
+  const operatorInformedDeadlockRetry =
+    deadlockGate.action === "allow" && deadlockGate.informedReset;
+  if (deadlockGate.action === "refuse") {
+    appendRunLog(
+      project.rootPath,
+      run.id,
+      `retry_draft refused: planning deadlock stands (${priorDiagnosis?.title ?? "planning-deadlock"}) — change an input (rerun_research / revise intent), then retry from the blocked surface.`,
+    );
+    return {
+      status: 409,
+      body: { ...deadlockGate.refusal, stage: run.stage },
+    };
+  }
   // `blocked` is the escalation target of the draft-gate circuit breaker, so an
   // explicit operator retry_draft there is an INFORMED retry: it clears the
   // breaker instead of being re-blocked by the same fingerprint.
@@ -1179,22 +1199,41 @@ async function executeRetryDraft(
     };
   }
 
+  // An informed retry after a planning deadlock clears the cumulative budget
+  // (attempts / wall-clock anchor / contradiction ledger) so the retry is not
+  // instantly re-deadlocked by the impasse the operator has now seen.
+  if (operatorInformedDeadlockRetry) {
+    resetPhasePlanningBudget(project.rootPath, phase.id);
+    appendRunLog(
+      project.rootPath,
+      run.id,
+      "retry_draft: operator-informed retry after planning deadlock — cumulative planning budget + contradiction ledger reset.",
+    );
+  }
+
   // Draft-gate circuit breaker: two automatic re-drafts that produced the SAME
   // normalized rejection set stop the loop and escalate to the existing
   // `blocked` operator surface (get_operator_suggestions / blockedReason stop
   // text) — no new RunStage or advance-matrix cell. A distinct rejection set
-  // resets the counter, so a genuinely different fault still retries.
+  // resets the counter, so a genuinely different fault still retries. When the
+  // semantic gap-identity ledger is present, reworded rejections share one
+  // canonical identity and the breaker keys off THAT (judge phrasing drift no
+  // longer resets it).
   const retryGate = decideDraftRetryGate({
     draftIssues: persistedDraftIssueSet(priorDiagnosis),
     priorFingerprint: priorDiagnosis?.retryFingerprint,
     priorRetryCount: priorDiagnosis?.retryCount,
     operatorInformed: operatorInformedRetry,
+    gapIdentities: priorDiagnosis?.gapIdentities,
   });
   const retryFingerprint = retryGate.fingerprint;
   const priorRetryCount = retryGate.retryCount;
   if (retryGate.action === "escalate") {
     touchRunStage(run.id, "blocked");
     updatePhaseStatus(phase.id, "blocked");
+    // Store + phase artifact must agree — the deadlock path writes both; a
+    // store-only "blocked" leaves status.json claiming "draft" forever.
+    writePhaseStatus(project.rootPath, phase.id, "blocked");
     appendRunLog(
       project.rootPath,
       run.id,
@@ -1251,9 +1290,15 @@ async function executeRetryDraft(
         onStage: (s) => touchRunStage(run.id, s),
       });
       touchRunStage(run.id, stage);
+      // A planning deadlock returns "blocked" — preserve it (the diagnosis
+      // the operator must act on), never overwrite it back to "draft".
       updatePhaseStatus(
         phase.id,
-        stage === "in_review" ? "in_review" : "draft",
+        stage === "in_review"
+          ? "in_review"
+          : stage === "blocked"
+            ? "blocked"
+            : "draft",
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

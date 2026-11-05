@@ -896,19 +896,30 @@ describe("PlanningBudget", () => {
       SLOPCONTROL_PLANNING_SELF_HEAL_ROUNDS: "7",
       SLOPCONTROL_PLANNING_RESEARCH_RERUNS: "0",
       SLOPCONTROL_PLANNING_WALL_CLOCK_MS: "900000",
+      SLOPCONTROL_PLANNING_PHASE_MAX_ATTEMPTS: "4",
+      SLOPCONTROL_PLANNING_CUMULATIVE_MS: "1800000",
     } as NodeJS.ProcessEnv);
     assert.deepEqual(budget, {
       legRetries: 5,
       selfHealRounds: 7,
       researchReruns: 0,
       wallClockMs: 900_000,
+      phaseMaxAttempts: 4,
+      cumulativeMs: 1_800_000,
     });
     const garbage = resolvePlanningBudget({
       SLOPCONTROL_PLANNING_LEG_RETRIES: "soon",
       SLOPCONTROL_PLANNING_WALL_CLOCK_MS: "-4",
+      SLOPCONTROL_PLANNING_PHASE_MAX_ATTEMPTS: "lots",
+      SLOPCONTROL_PLANNING_CUMULATIVE_MS: "-1",
     } as NodeJS.ProcessEnv);
     assert.equal(garbage.legRetries, DEFAULT_PLANNING_BUDGET.legRetries);
     assert.equal(garbage.wallClockMs, DEFAULT_PLANNING_BUDGET.wallClockMs);
+    assert.equal(
+      garbage.phaseMaxAttempts,
+      DEFAULT_PLANNING_BUDGET.phaseMaxAttempts,
+    );
+    assert.equal(garbage.cumulativeMs, DEFAULT_PLANNING_BUDGET.cumulativeMs);
   });
 
   it("one exhausted-budget detail shape per knob, carrying the policy numbers", () => {

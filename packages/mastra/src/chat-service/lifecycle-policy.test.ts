@@ -19,6 +19,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   researching: {
@@ -27,6 +28,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   drafting: {
@@ -35,6 +37,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   in_review: {
@@ -43,6 +46,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   accepted: {
@@ -51,6 +55,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   designing: {
@@ -59,6 +64,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   design_complete: {
@@ -67,6 +73,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   developing: {
@@ -75,6 +82,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   complete: {
@@ -83,6 +91,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   blocked: {
@@ -91,6 +100,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   failed: {
@@ -99,6 +109,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
   interrupted: {
@@ -107,6 +118,7 @@ const EXPECTED = {
     design_required: { kind: "dispatch", tool: "start_design" },
     review_required: { kind: "dispatch", tool: "submit_review" },
     already_running: { kind: "working" },
+    planning_deadlock: { kind: "stop" },
     unknown_error: { kind: "stop" },
   },
 } as const satisfies Record<RunStage, Record<AdvanceEventType, Expected>>;
@@ -181,5 +193,26 @@ describe("parseAdvanceEvent", () => {
       "review_required",
     );
     assert.equal(parseAdvanceEvent("nope").type, "unknown_error");
+  });
+
+  it("maps the planning_deadlock 409 to a deadlock event", () => {
+    const event = parseAdvanceEvent(
+      'ERROR:\n{"error":"planning_deadlock","message":"The planning loop is in a judgement deadlock"}',
+    );
+    assert.equal(event.type, "planning_deadlock");
+  });
+});
+
+describe("planning deadlock policy", () => {
+  it("stops and refuses another blind retry_draft", () => {
+    const decision = decideAdvance(
+      "failed",
+      eventForType("planning_deadlock", "planning_deadlock 409"),
+    );
+    assert.equal(decision.kind, "stop");
+    if (decision.kind === "stop") {
+      assert.match(decision.reason, /Planning deadlock/);
+      assert.match(decision.reason, /Do NOT call retry_draft/);
+    }
   });
 });

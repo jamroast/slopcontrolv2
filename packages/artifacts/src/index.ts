@@ -44,7 +44,10 @@ import {
   parseChangeIntentJson,
 } from "./change-intent.js";
 import type { ChangeIntent } from "./change-intent.js";
-import type { PersistedDiagnosis } from "./diagnosis.js";
+import type {
+  PersistedDiagnosis,
+  PlanningGapContradiction,
+} from "./diagnosis.js";
 import { normalizeGap } from "./diagnosis.js";
 import { probeProjectForDecisions } from "./blueprint-probes.js";
 import {
@@ -1314,16 +1317,28 @@ export function phaseDiagnosisPath(projectRoot: string, phaseId: string): string
   return join(phaseDir(projectRoot, phaseId), "diagnosis.json");
 }
 
-export type { PersistedDiagnosis } from "./diagnosis.js";
+export type { PersistedDiagnosis, PlanningGapContradiction } from "./diagnosis.js";
 export {
   mergePlanningIssueLedger,
   normalizeGap,
   sha256Hex,
   draftIssuesFingerprint,
+  selectDraftRetryIssueSet,
   decideDraftRetryGate,
   DRAFT_RETRY_FINGERPRINT_LIMIT,
+  canonicalGapId,
+  applyGapIdentityMatches,
+  semanticGapSetFingerprint,
+  mergePlanningContradictions,
+  decidePlanningDeadlock,
+  decidePlanningDeadlockRetryGate,
+  PLANNING_CONTRADICTION_DEADLOCK_LIMIT,
   type DraftRetryGateDecision,
   type PlanningIssueLedger,
+  type PlanningDeadlockDecision,
+  type PlanningDeadlockReason,
+  type PlanningDeadlockRetryGateDecision,
+  type PlanningDeadlockRetryRefusal,
 } from "./diagnosis.js";
 
 /** Replace failure diagnosis with a success stub when the phase completes. */
@@ -1671,6 +1686,10 @@ export function writeDiagnosisWithLedger(
       researchHash: prior.researchHash,
       retryFingerprint: prior.retryFingerprint,
       retryCount: prior.retryCount,
+      gapIdentities: prior.gapIdentities,
+      contradictions: prior.contradictions,
+      planningAttempts: prior.planningAttempts,
+      planningStartedAt: prior.planningStartedAt,
     };
     if (isPlanning) {
       // Ledger-aware writers (recoverableDraftFail) pass the ALREADY-merged,
@@ -1709,6 +1728,15 @@ export function writeDiagnosisWithLedger(
             : ledgerFields.retryFingerprint === diagnosis.retryFingerprint
               ? (ledgerFields.retryCount ?? 0)
               : 0,
+        // Semantic identities / contradiction ledger / cumulative budget:
+        // absent means "writer knows nothing" → carry the prior forward.
+        gapIdentities: diagnosis.gapIdentities ?? ledgerFields.gapIdentities,
+        contradictions:
+          diagnosis.contradictions ?? ledgerFields.contradictions,
+        planningAttempts:
+          diagnosis.planningAttempts ?? ledgerFields.planningAttempts,
+        planningStartedAt:
+          diagnosis.planningStartedAt ?? ledgerFields.planningStartedAt,
       };
     } else {
       // Non-planning diagnosis: carry the ledger forward untouched.
@@ -1740,6 +1768,18 @@ export function writeDiagnosisWithLedger(
           : {}),
         ...(typeof ledgerFields.retryCount === "number"
           ? { retryCount: ledgerFields.retryCount }
+          : {}),
+        ...(ledgerFields.gapIdentities
+          ? { gapIdentities: ledgerFields.gapIdentities }
+          : {}),
+        ...(ledgerFields.contradictions
+          ? { contradictions: ledgerFields.contradictions }
+          : {}),
+        ...(typeof ledgerFields.planningAttempts === "number"
+          ? { planningAttempts: ledgerFields.planningAttempts }
+          : {}),
+        ...(ledgerFields.planningStartedAt
+          ? { planningStartedAt: ledgerFields.planningStartedAt }
           : {}),
       };
     }
@@ -1818,6 +1858,82 @@ export function recordPhaseDraftRetryAttempt(
 }
 
 /**
+ * Persist one planning draft attempt on the PHASE diagnosis copy (the durable
+ * ledger) — the cross-retry cumulative budget. Sets `planningStartedAt` on
+ * the first recorded attempt and never moves it afterwards. Returns the state
+ * that was persisted, or null when the phase has no diagnosis yet (the first
+ * attempt lands on the first failure diagnosis instead — see
+ * buildPlanningFailureDiagnosis).
+ */
+export function recordPhasePlanningAttempt(
+  projectRoot: string,
+  phaseId: string,
+): { planningAttempts: number; planningStartedAt: string } | null {
+  const path = phaseDiagnosisPath(projectRoot, phaseId);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as PersistedDiagnosis;
+    // A complete/clear stub is not a planning ledger — leave it alone.
+    if (parsed.fingerprint === "complete") return null;
+    const planningAttempts = (parsed.planningAttempts ?? 0) + 1;
+    const planningStartedAt =
+      parsed.planningStartedAt ?? new Date().toISOString();
+    writeFileSync(
+      path,
+      `${JSON.stringify(
+        { ...parsed, planningAttempts, planningStartedAt },
+        null,
+        2,
+      )}\n`,
+      "utf-8",
+    );
+    return { planningAttempts, planningStartedAt };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Operator-driven cumulative-budget reset after a planning deadlock: zero the
+ * attempts counter and re-anchor the clock while preserving the gap/contra-
+ * diction ledger (the breaker reset semantics, applied to the deadlock gate).
+ */
+export function resetPhasePlanningBudget(
+  projectRoot: string,
+  phaseId: string,
+): boolean {
+  const path = phaseDiagnosisPath(projectRoot, phaseId);
+  if (!existsSync(path)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as PersistedDiagnosis;
+    if (
+      (parsed.planningAttempts ?? 0) === 0 &&
+      !parsed.planningStartedAt &&
+      (parsed.contradictions ?? []).length === 0
+    ) {
+      return false;
+    }
+    writeFileSync(
+      path,
+      `${JSON.stringify(
+        {
+          ...parsed,
+          planningAttempts: 0,
+          planningStartedAt: undefined,
+          contradictions: undefined,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf-8",
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Structured diagnosis for research/draft process failures (Change Intent
  * reject, empty research, needs_intent, etc.) — same shape as develop failures
  * so get_run / get_phase_status / dashboard can show it.
@@ -1859,6 +1975,29 @@ export function buildPlanningFailureDiagnosis(opts: {
    * ledger so the next retry can tell "same rejection" from "new fault".
    */
   draftIssuesFingerprint?: string;
+  /**
+   * Prior diagnosis retry state. Every failure REWRITES the phase diagnosis,
+   * so a hardcoded retryCount reset would zero the circuit-breaker count on
+   * every round and the breaker could never escalate (the phase-228 loop).
+   * When the new fingerprint matches the prior one the accumulated count is
+   * carried forward; a genuinely different rejection starts a fresh budget.
+   */
+  priorRetryFingerprint?: string;
+  priorRetryCount?: number;
+  /** Semantic identity map (canonical gap ids) — see PersistedDiagnosis. */
+  gapIdentities?: Record<string, string>;
+  /** Cumulative judge self-contradictions (planning-deadlock input). */
+  contradictions?: PlanningGapContradiction[];
+  /** Gaps the arbiter refused to reproduce in this verdict (audit only). */
+  contestedRejections?: string[];
+  /** This verdict's suggestedFixes (judge self-contradiction context). */
+  latestSuggestedFixes?: string[];
+  /** This verdict's resolvedGaps (kept resolved across retry boundaries). */
+  latestResolvedGaps?: string[];
+  /** Cumulative draft attempts (cross-retry budget). */
+  planningAttempts?: number;
+  /** First-failure anchor for the cumulative wall-clock budget. */
+  planningStartedAt?: string;
 }): PersistedDiagnosis {
   const detail = (opts.detail ?? "").trim() || "(no detail)";
   const kind =
@@ -1873,8 +2012,16 @@ export function buildPlanningFailureDiagnosis(opts: {
   // the operator guidance must say retry_draft will re-run the research leg,
   // not "research intact".
   const hasOpenResearchGaps = (opts.researchIssues ?? []).length > 0;
+  const isDeadlock = kind === "planning-deadlock";
   const defaultActions =
-    opts.stage === "draft"
+    isDeadlock
+      ? [
+          "Do NOT call retry_draft again blindly — the planning loop is in a judgement deadlock, and another identical retry re-runs the same rejection cycle.",
+          "Read the open-issue ledger and the judge contradiction set (get_operator_suggestions / diagnosis.contradictions): each entry names a gap and what it conflicts with (a prior verdict, a judge-prescribed fix, or deterministic ground truth).",
+          "Break the deadlock by changing an INPUT, not the wording: rerun_research with operator clarification, revise the ask / Change Intent so the contradicted requirement is settled, or hand-review RESEARCH.md and PHASE.md in the repo and correct the contested facts.",
+          "After an input change, retry_draft from this blocked state is an informed retry: it clears the deadlock budget and the draft-gate breaker.",
+        ]
+      : opts.stage === "draft"
       ? hasOpenResearchGaps
         ? [
             "Call retry_draft only when the run stage is failed or interrupted — not in_review. It re-runs the research leg for the open research-attributed gaps first (bounded by the research-rerun budget), then re-drafts.",
@@ -1906,11 +2053,13 @@ export function buildPlanningFailureDiagnosis(opts: {
     rootCause: detail.slice(0, 4_000),
     evidence: detail.slice(0, 12_000),
     nextActions:
-      opts.stage === "draft"
-        ? hasOpenResearchGaps
-          ? "Retry draft (re-runs the research leg for the open research gaps first)."
-          : "Retry draft (research intact)."
-        : "Retry research or fix bootstrap intent.",
+      isDeadlock
+        ? "Break the judgement deadlock: change an input (rerun_research with clarification, revise the ask/Intent, or correct the contested facts), then retry_draft as an informed retry."
+        : opts.stage === "draft"
+          ? hasOpenResearchGaps
+            ? "Retry draft (re-runs the research leg for the open research gaps first)."
+            : "Retry draft (research intact)."
+          : "Retry research or fix bootstrap intent.",
     ...(opts.issues?.length
       ? {
           issues: opts.issues
@@ -1949,7 +2098,43 @@ export function buildPlanningFailureDiagnosis(opts: {
       : {}),
     ...(opts.researchHash ? { researchHash: opts.researchHash } : {}),
     ...(opts.draftIssuesFingerprint
-      ? { retryFingerprint: opts.draftIssuesFingerprint, retryCount: 0 }
+      ? {
+          retryFingerprint: opts.draftIssuesFingerprint,
+          retryCount:
+            opts.priorRetryFingerprint !== undefined &&
+            opts.priorRetryFingerprint === opts.draftIssuesFingerprint
+              ? (opts.priorRetryCount ?? 0)
+              : 0,
+        }
+      : {}),
+    ...(opts.gapIdentities ? { gapIdentities: opts.gapIdentities } : {}),
+    ...(opts.contradictions?.length
+      ? { contradictions: opts.contradictions }
+      : {}),
+    ...(opts.contestedRejections?.length
+      ? { contestedRejections: opts.contestedRejections.map((g) => g.trim()).filter(Boolean) }
+      : {}),
+    ...(opts.latestSuggestedFixes?.length
+      ? {
+          latestSuggestedFixes: opts.latestSuggestedFixes
+            .map((g) => g.trim())
+            .filter(Boolean)
+            .slice(0, 40),
+        }
+      : {}),
+    ...(opts.latestResolvedGaps?.length
+      ? {
+          latestResolvedGaps: opts.latestResolvedGaps
+            .map((g) => g.trim())
+            .filter(Boolean)
+            .slice(0, 40),
+        }
+      : {}),
+    ...(typeof opts.planningAttempts === "number"
+      ? { planningAttempts: opts.planningAttempts }
+      : {}),
+    ...(opts.planningStartedAt
+      ? { planningStartedAt: opts.planningStartedAt }
       : {}),
     fingerprint: `planning-${kind}-${fingerprint}`,
     codingAgentShouldFix: true,

@@ -63,6 +63,10 @@ export interface JudgeResearchQualityOptions {
    * inventing an unbounded stream of fresh issues (convergence pressure).
    */
   priorGaps?: string[];
+  /** The judge's OWN earlier suggestedFixes — anti flip-flop context. */
+  priorSuggestedFixes?: string[];
+  /** Findings already verified resolved — never re-reported. */
+  priorResolvedGaps?: string[];
   timeoutMs?: number;
 }
 
@@ -124,7 +128,10 @@ export async function judgeResearchQualityViaLlm(
       "Phase description:",
       clip(opts.phaseDescription ?? "", 4_000),
       "",
-      formatPriorGapsConvergenceBlock(opts.priorGaps ?? [], "RESEARCH.md"),
+      formatPriorGapsConvergenceBlock(opts.priorGaps ?? [], "RESEARCH.md", {
+        suggestedFixes: opts.priorSuggestedFixes,
+        resolvedGaps: opts.priorResolvedGaps,
+      }),
       "",
       "RESEARCH.md excerpt:",
       clip(opts.researchExcerpt ?? "", PLANNING_JUDGE_EXCERPT_CHARS),

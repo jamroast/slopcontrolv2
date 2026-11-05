@@ -40,6 +40,7 @@ export const ADVANCE_EVENT_TYPES = [
   "design_required",
   "review_required",
   "already_running",
+  "planning_deadlock",
   "unknown_error",
 ] as const;
 
@@ -51,6 +52,7 @@ export type AdvanceEvent =
   | { type: "design_required" }
   | { type: "review_required" }
   | { type: "already_running" }
+  | { type: "planning_deadlock"; detail: string }
   | { type: "unknown_error"; detail: string };
 
 export type AdvanceDecision =
@@ -68,7 +70,7 @@ function blockedReason(stage: RunStage): string {
     return "Run is blocked. Use get_run / get_operator_suggestions, then retry_draft or rerun_research (planning failures), retry_development, retry_verify (worktree), or retry_root_verify (post-merge root) — do not invent a next step.";
   }
   if (isTerminalRunStage(stage)) {
-    return `Run is ${stage}. Use get_run / get_operator_suggestions, then retry_draft or rerun_research (planning failures), retry_development, retry_verify (worktree), or retry_root_verify (post-merge root) — do not invent a next step.`;
+    return `Run is ${stage}. Use get_run / get_operator_suggestions, then retry_draft or rerun_research (planning failures), retry_development, retry_verify (worktree), or retry_root_verify (post-merge root) — do not invent a next step. When the phase diagnosis is tagged planning-deadlock, do NOT call retry_draft: present the judge contradiction set to the operator and let them change an input first (rerun_research with clarification, revise the ask / Change Intent, or correct the contested facts).`;
   }
   return `Stage ${stage} does not auto-advance.`;
 }
@@ -84,6 +86,19 @@ export function decideAdvance(
 ): AdvanceDecision {
   if (event.type === "already_running") {
     return { kind: "working" };
+  }
+  if (event.type === "planning_deadlock") {
+    // The planning loop refused a blind retry: it failed to learn from
+    // repeated judgements (judge self-contradictions / exhausted cumulative
+    // budget). STOP and surface the impasse — never re-issue retry_draft.
+    return {
+      kind: "stop",
+      reason:
+        `Planning deadlock — the loop stopped retrying because repeated judgements could not converge. ` +
+        `Use get_operator_suggestions / get_run and present the judge contradiction set to the operator. ` +
+        `Do NOT call retry_draft again: the operator breaks the deadlock by changing an input (rerun_research with clarification, revising the ask / Change Intent, or correcting the contested facts); an explicit retry from the blocked surface is their informed choice. ` +
+        `Detail: ${event.detail.slice(0, 400)}`,
+    };
   }
   if (event.type === "unknown_error") {
     return { kind: "stop", reason: event.detail.slice(0, 800) };
@@ -134,6 +149,9 @@ export function parseAdvanceEvent(text: string): AdvanceEvent {
   const body = text.replace(/^ERROR:\s*/i, "");
   const haystack = `${code}\n${body}`;
 
+  if (code === "planning_deadlock" || /planning_deadlock/i.test(haystack)) {
+    return { type: "planning_deadlock", detail: body.slice(0, 800) };
+  }
   if (code === "design_required" || /design_required/i.test(haystack)) {
     return { type: "design_required" };
   }
@@ -153,6 +171,8 @@ export function eventForType(
   type: AdvanceEventType,
   detail = "unknown",
 ): AdvanceEvent {
-  if (type === "unknown_error") return { type, detail };
+  if (type === "unknown_error" || type === "planning_deadlock") {
+    return { type, detail };
+  }
   return { type };
 }

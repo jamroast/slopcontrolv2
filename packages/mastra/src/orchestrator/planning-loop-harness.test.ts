@@ -107,6 +107,8 @@ type JudgeVerdict = {
   suggestedFixes?: string[];
   researchFaults?: string[];
   draftFaults?: string[];
+  resolvedGaps?: string[];
+  gapsDetailed?: Array<{ gap: string; section: string }>;
 };
 
 type Captured = { system: string; user: string };
@@ -135,7 +137,7 @@ function stubAgent(
   } as unknown as Agent;
 }
 
-function fakeRegistry(dir: string): LlmRegistry {
+function fakeRegistry(dir: string, opts?: { withFallback?: boolean }): LlmRegistry {
   const path = join(dir, "endpoints.json");
   writeFileSync(
     path,
@@ -149,6 +151,22 @@ function fakeRegistry(dir: string): LlmRegistry {
           modelId: "fake-model",
           capabilities: { chat: true, vision: false, imageGen: false },
         },
+        // A distinct model the supervisor role binds to — resolves as the
+        // judge fallback endpoint (the rejection arbiter's independent
+        // second judgement). Absent unless the test opts in: production
+        // behaviour with no fallback is "arbiter skipped, logged".
+        ...(opts?.withFallback
+          ? [
+              {
+                id: "fake-fallback",
+                label: "fake-fallback",
+                baseUrl: "http://127.0.0.1:9/v1",
+                apiType: "openai-chat",
+                modelId: "fake-fallback-model",
+                capabilities: { chat: true, vision: false, imageGen: false },
+              },
+            ]
+          : []),
       ],
       roles: {
         research: { endpointId: "fake" },
@@ -156,7 +174,9 @@ function fakeRegistry(dir: string): LlmRegistry {
         classification: { endpointId: "fake" },
         judge: { endpointId: "fake" },
         ask: { endpointId: "fake" },
-        supervisor: { endpointId: "fake" },
+        supervisor: opts?.withFallback
+          ? { endpointId: "fake-fallback" }
+          : { endpointId: "fake" },
         coding: { endpointId: "fake" },
         design: { endpointId: "fake" },
       },
@@ -180,14 +200,30 @@ function chatReply(content: unknown): Response {
   );
 }
 
+type GapMatchDecision = {
+  verdict: "same" | "new" | "contradicts";
+  /** 1-based PRIORS index (required for same/contradicts). */
+  matchesPriorIndex?: number;
+  note?: string;
+};
+
 /**
  * Route LLM calls by system prompt. The phase-quality verdict is a function of
  * the DRAFT CONTENT (like a real judge), so transport retries — which resend
  * the prompt with an added "fix your JSON" note — get the same verdict.
+ *
+ * The gap reconciler + arbiter default to legacy-preserving behaviour (every
+ * finding "new", every contested finding reproduced) so pre-reconciler tests
+ * run unchanged; self-heal tests program them via `matchGaps` / `arbitrate`.
  */
 function installFetchStub(opts: {
   judge: (input: { user: string }) => JudgeVerdict;
   judgeCalls: Captured[];
+  /** Per NEW finding (N-index order): its classification. Default: all "new". */
+  matchGaps?: (input: { user: string; newCount: number }) => GapMatchDecision[];
+  /** Per contested finding (C-index order): reproduced? Default: all true. */
+  arbitrate?: (input: { user: string; contestedCount: number }) => boolean[];
+  arbiterCalls?: Captured[];
 }): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = (async (
@@ -206,6 +242,45 @@ function installFetchStub(opts: {
     if (system.includes("PHASE.md quality judge")) {
       opts.judgeCalls.push({ system, user });
       return chatReply(opts.judge({ user }));
+    }
+    if (system.includes("planning-gap reconciler")) {
+      // Count N-items from our own prompt format (structural parse).
+      const newSection = user.split("NEW findings to classify:")[1] ?? "";
+      const newCount = newSection
+        .split("\n")
+        .filter((line) => /^N\d+\. /.test(line)).length;
+      const decisions: GapMatchDecision[] = opts.matchGaps
+        ? opts.matchGaps({ user, newCount })
+        : Array.from({ length: newCount }, () => ({
+            verdict: "new" as const,
+          }));
+      return chatReply({
+        matches: decisions.map((decision, i) => ({
+          gapIndex: i + 1,
+          verdict: decision.verdict,
+          ...(decision.matchesPriorIndex !== undefined
+            ? { matchesPriorIndex: decision.matchesPriorIndex }
+            : {}),
+          ...(decision.note ? { note: decision.note } : {}),
+        })),
+      });
+    }
+    if (system.includes("independent rejection arbiter")) {
+      opts.arbiterCalls?.push({ system, user });
+      const contestedSection = user.split("Contested findings to verify:")[1] ?? "";
+      const contestedCount = contestedSection
+        .split("\n")
+        .filter((line) => /^C\d+\. /.test(line)).length;
+      const reproduced = opts.arbitrate
+        ? opts.arbitrate({ user, contestedCount })
+        : Array.from({ length: contestedCount }, () => true);
+      return chatReply({
+        verdicts: reproduced.map((flag, i) => ({
+          gapIndex: i + 1,
+          reproduced: flag,
+          reason: flag ? "objectively present and fatal" : "not reproduced",
+        })),
+      });
     }
     if (system.includes("Change Intent alignment judge")) {
       return chatReply({
@@ -992,13 +1067,22 @@ PHASE_COMPLETE
       assert.match(judgedV2!.user, /already rejected an earlier draft/);
       assert.ok(judgedV2!.user.includes(gapA), "gap A must be prior context");
 
-      // Third judgement: A was resolved and must not be re-seeded; B still is.
+      // Third judgement: A was resolved and must not be re-seeded as an OPEN
+      // gap; B still is. (A legitimately appears in the judge's own RESOLVED
+      // context — the anti-flip-flop "never re-report" list.)
       assert.match(judgedV3!.user, /already rejected an earlier draft/);
-      assert.ok(judgedV3!.user.includes(gapB), "unresolved gap B must be prior context");
+      const openGapSection = judgedV3!.user
+        .split("with these gaps:")[1]
+        ?.split("The draft was rewritten")[0] ?? "";
       assert.ok(
-        !judgedV3!.user.includes(gapA),
-        "resolved gap A must not be re-asserted",
+        openGapSection.includes(gapB),
+        "unresolved gap B must be prior context",
       );
+      assert.ok(
+        !openGapSection.includes(gapA),
+        "resolved gap A must not be re-asserted as an open gap",
+      );
+      assert.match(judgedV3!.user, /RESOLVED — never re-report/);
 
       const log = readFileSync(join(root, ".slopcontrol", "runs", "run-1", "log.txt"), "utf8");
       assert.match(log, /Phase quality judge resolved prior gaps/);
@@ -1762,6 +1846,467 @@ PHASE_COMPLETE
       const written = readPhaseDoc(root, PHASE_ID) ?? "";
       const gate = validatePhaseDocForDev(written, { projectRoot: root });
       assert.equal(gate.ok, true, gate.issues.join("; "));
+    } finally {
+      restore();
+      globalThis.fetch = originalFetch;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* Self-heal convergence: semantic breaker, arbiter, deadlock, and     */
+  /* targeted section repair (genericized 228 scenario).                 */
+  /* ------------------------------------------------------------------ */
+
+  it("reworded identical rejections share one semantic identity (breaker input survives judge drift)", async () => {
+    // The judge rejects the same underlying fault with different words each
+    // round. The reconciler folds the rewording into the prior gap's
+    // canonical identity, so the persisted breaker fingerprint stays stable
+    // across draft attempts instead of resetting every round.
+    const root = mkdtempSync(join(tmpdir(), "planning-semantic-breaker-"));
+    const gapV1 =
+      "Automated Checks target tests/unit/widget.test.ts, which is not declared in ## File Changes";
+    const gapV2 =
+      "The check suite asserts tests/unit/widget.test.ts but that path never appears in the File Changes section";
+    const restore = installFetchStub({
+      judgeCalls: [],
+      judge: ({ user }) =>
+        user.includes("Widget state is read-only")
+          ? {
+              ok: false,
+              gaps: [gapV2],
+              suggestedFixes: ["Declare the test file"],
+              researchFaults: [],
+              draftFaults: [gapV2],
+              resolvedGaps: [],
+            }
+          : {
+              ok: false,
+              gaps: [gapV1],
+              suggestedFixes: ["Declare the test file"],
+              researchFaults: [],
+              draftFaults: [gapV1],
+              resolvedGaps: [],
+            },
+      // Content-based (transport retries resend the same prompt): a verdict
+      // with no open priors is fresh; once an open prior exists the reworded
+      // finding is the SAME fault, matched to the first prior (P1).
+      matchGaps: ({ user }) => {
+        const priorsSection =
+          user
+            .split("PRIORS (open / resolved / fix / fact):")[1]
+            ?.split("NEW findings")[0] ?? "";
+        return /\[open\]/.test(priorsSection)
+          ? [{ verdict: "same", matchesPriorIndex: 1 }]
+          : [{ verdict: "new" }];
+      },
+    });
+    const plannerCalls: string[] = [];
+    try {
+      writeFixture(root);
+      const phaseDir = join(root, ".slopcontrol", "phases", PHASE_ID);
+      writeFileSync(
+        join(phaseDir, "RESEARCH.md"),
+        `${RESEARCH_MD}\n${"evidence note\n".repeat(4)}`,
+      );
+      const project = makeProject(root);
+      const phase = makePhase();
+      const run = makeRun();
+      const variants = [PHASE_MD, PHASE_MD_V2];
+      const orchestrator = new ChangeOrchestrator({
+        dataDir: root,
+        registry: fakeRegistry(root),
+        agents: {
+          phasePlannerAgent: stubAgent(
+            () =>
+              variants[Math.min(plannerCalls.length - 1, variants.length - 1)]!,
+            plannerCalls,
+            join(phaseDir, "PHASE.md"),
+          ),
+        } as unknown as OrchestratorAgents,
+      });
+
+      const first = await orchestrator.draftPhase({ project, phase, run });
+      assert.equal(first, "failed", "every verdict rejects in this scenario");
+      const firstDiagnosis = readLatestDiagnosisForPhase(root, PHASE_ID)!;
+      const identities = firstDiagnosis.gapIdentities ?? {};
+      // Both wordings map to ONE canonical id — the semantic breaker input.
+      const ids = new Set(Object.values(identities));
+      assert.equal(
+        ids.size,
+        1,
+        `reworded rejections must share one canonical id, got ${JSON.stringify(identities)}`,
+      );
+      assert.ok(firstDiagnosis.retryFingerprint, "breaker fingerprint persisted");
+
+      // A second attempt rejecting the SAME fault (again reworded) must keep
+      // the identical fingerprint — the pre-fix behaviour drifted every round.
+      const second = await orchestrator.draftPhase({ project, phase, run });
+      assert.equal(second, "failed");
+      const secondDiagnosis = readLatestDiagnosisForPhase(root, PHASE_ID)!;
+      assert.equal(
+        secondDiagnosis.retryFingerprint,
+        firstDiagnosis.retryFingerprint,
+        "semantic fingerprint must not drift across attempts",
+      );
+      assert.equal(
+        Object.keys(secondDiagnosis.gapIdentities ?? {}).length,
+        2,
+        "both wordings stay mapped",
+      );
+    } finally {
+      restore();
+      globalThis.fetch = originalFetch;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("judge flip-flop: the arbiter excludes a non-reproduced contradiction and the leg passes with a note", async () => {
+    // The judge asserts a fact the deterministic blocks already settled
+    // ("the file does not exist" — it does). The reconciler flags the
+    // contradiction; the independent arbiter refuses to reproduce it; the
+    // rejection stops binding and the loop passes — never a repair chasing a
+    // phantom fault.
+    const root = mkdtempSync(join(tmpdir(), "planning-arbiter-"));
+    const flipFlopGap =
+      "Automated Checks grep `StatusWidget` in src/dashboard.tsx but that file does not exist";
+    const arbiterCalls: Captured[] = [];
+    const restore = installFetchStub({
+      judgeCalls: [],
+      arbiterCalls,
+      judge: () => ({
+        ok: false,
+        gaps: [flipFlopGap],
+        suggestedFixes: ["Create src/dashboard.tsx"],
+        researchFaults: [],
+        draftFaults: [flipFlopGap],
+        resolvedGaps: [],
+      }),
+      // One priors entry: the ground-truth fact "check target exists on
+      // disk: src/dashboard.tsx" — P1 (no open/resolved/fix priors on the
+      // first verdict).
+      matchGaps: () => [
+        {
+          verdict: "contradicts",
+          matchesPriorIndex: 1,
+          note: "asserts a missing file the deterministic block confirmed exists",
+        },
+      ],
+      arbitrate: () => [false],
+    });
+    const plannerCalls: string[] = [];
+    try {
+      writeFixture(root);
+      const project = makeProject(root);
+      const phase = makePhase();
+      const run = makeRun();
+      const phaseDir = join(root, ".slopcontrol", "phases", PHASE_ID);
+      const orchestrator = new ChangeOrchestrator({
+        dataDir: root,
+        // The arbiter binds to the fallback endpoint (an independent second
+        // judgement); without one production skips arbitration by design.
+        registry: fakeRegistry(root, { withFallback: true }),
+        agents: {
+          phasePlannerAgent: stubAgent(
+            () => PHASE_MD,
+            plannerCalls,
+            join(phaseDir, "PHASE.md"),
+          ),
+        } as unknown as OrchestratorAgents,
+      });
+
+      const stage = await orchestrator.draftPhase({ project, phase, run });
+      assert.equal(
+        stage,
+        "in_review",
+        "a non-reproduced rejection must not bind — the draft passes",
+      );
+      // (One logical arbitration is fetched several times by the transport
+      // ladder, so assert presence, not an exact call count.)
+      assert.ok(
+        arbiterCalls.length >= 1,
+        "the arbiter verifies the contradiction",
+      );
+      assert.ok(
+        arbiterCalls[0]!.user.includes(flipFlopGap),
+        "the arbiter sees the contested gap",
+      );
+      assert.equal(
+        plannerCalls.length,
+        1,
+        "no repair leg runs for a contested-away rejection",
+      );
+      const log = readFileSync(
+        join(root, ".slopcontrol", "runs", "run-1", "log.txt"),
+        "utf8",
+      );
+      assert.match(log, /arbiter excluded 1 non-reproduced gap/);
+      assert.match(log, /passed after arbitration excluded/);
+    } finally {
+      restore();
+      globalThis.fetch = originalFetch;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cumulative planning budget + contradiction ledger escalate to a planning-deadlock blocked phase", async () => {
+    // Attempts ceiling: a phase that already burned its cumulative draft
+    // attempts never enters the loop — it blocks with a deadlock diagnosis.
+    const rootAttempts = mkdtempSync(join(tmpdir(), "planning-deadlock-attempts-"));
+    const restore = installFetchStub({
+      judgeCalls: [],
+      judge: () => ({
+        ok: true,
+        gaps: [],
+        researchFaults: [],
+        draftFaults: [],
+        resolvedGaps: [],
+      }),
+    });
+    try {
+      writeFixture(rootAttempts);
+      const phaseDirA = join(
+        rootAttempts,
+        ".slopcontrol",
+        "phases",
+        PHASE_ID,
+      );
+      writeFileSync(
+        join(phaseDirA, "diagnosis.json"),
+        `${JSON.stringify({
+          audience: "coding",
+          operatorActions: [],
+          class: "process",
+          confidence: "high",
+          title: "Draft rejected: phase quality judge",
+          rootCause: "x",
+          evidence: "x",
+          nextActions: "Retry draft.",
+          fingerprint: "planning-draft-failed-dead",
+          codingAgentShouldFix: true,
+          tags: ["planning", "draft", "phase-quality"],
+          issues: ["gap A"],
+          openIssues: ["gap A"],
+          draftIssues: ["gap A"],
+          planningAttempts: 6,
+          planningStartedAt: "2026-11-05T00:00:00.000Z",
+          phaseId: PHASE_ID,
+          runId: "run-0",
+          updatedAt: "2026-11-05T01:00:00.000Z",
+        })}\n`,
+      );
+      const orchestratorA = new ChangeOrchestrator({
+        dataDir: rootAttempts,
+        registry: fakeRegistry(rootAttempts),
+        agents: {
+          phasePlannerAgent: stubAgent(
+            () => PHASE_MD,
+            [],
+            join(phaseDirA, "PHASE.md"),
+          ),
+        } as unknown as OrchestratorAgents,
+      });
+      const stageA = await orchestratorA.draftPhase({
+        project: makeProject(rootAttempts),
+        phase: makePhase(),
+        run: makeRun(),
+      });
+      assert.equal(stageA, "blocked", "attempts ceiling blocks the phase");
+      const deadlockA = readLatestDiagnosisForPhase(rootAttempts, PHASE_ID)!;
+      assert.ok((deadlockA.tags ?? []).includes("planning-deadlock"));
+      assert.match(deadlockA.title, /Planning deadlock \(attempts\)/);
+      assert.ok(
+        (deadlockA.operatorActions ?? []).some((a) =>
+          /Do NOT call retry_draft again blindly/.test(a),
+        ),
+        "deadlock operator guidance steers away from blind retries",
+      );
+      const statusA = JSON.parse(
+        readFileSync(join(phaseDirA, "status.json"), "utf8"),
+      ) as { status: string };
+      assert.equal(statusA.status, "blocked");
+
+      // Contradiction ledger: three unarbitrated self-contradictions seeded
+      // from prior attempts block the next attempt before any judge call.
+      const rootContradictions = mkdtempSync(
+        join(tmpdir(), "planning-deadlock-contradictions-"),
+      );
+      try {
+        writeFixture(rootContradictions);
+        const phaseDirC = join(
+          rootContradictions,
+          ".slopcontrol",
+          "phases",
+          PHASE_ID,
+        );
+        writeFileSync(
+          join(phaseDirC, "diagnosis.json"),
+          `${JSON.stringify({
+            audience: "coding",
+            operatorActions: [],
+            class: "process",
+            confidence: "high",
+            title: "Draft rejected: phase quality judge",
+            rootCause: "x",
+            evidence: "x",
+            nextActions: "Retry draft.",
+            fingerprint: "planning-draft-failed-dead2",
+            codingAgentShouldFix: true,
+            tags: ["planning", "draft", "phase-quality"],
+            contradictions: [1, 2, 3].map((n) => ({
+              gap: `flip-flopped finding ${n}`,
+              conflictsWith: `prior verdict ${n}`,
+              source: "resolved-gap",
+              leg: "draft",
+              at: "2026-11-05T00:00:00.000Z",
+            })),
+            planningAttempts: 2,
+            // Recent anchor: only the contradiction ledger may trip the gate
+            // (a stale anchor would deadlock on cumulative-ms first).
+            planningStartedAt: new Date().toISOString(),
+            phaseId: PHASE_ID,
+            runId: "run-0",
+            updatedAt: "2026-11-05T01:00:00.000Z",
+          })}\n`,
+        );
+        const orchestratorC = new ChangeOrchestrator({
+          dataDir: rootContradictions,
+          registry: fakeRegistry(rootContradictions),
+          agents: {
+            phasePlannerAgent: stubAgent(
+              () => PHASE_MD,
+              [],
+              join(phaseDirC, "PHASE.md"),
+            ),
+          } as unknown as OrchestratorAgents,
+        });
+        const stageC = await orchestratorC.draftPhase({
+          project: makeProject(rootContradictions),
+          phase: makePhase(),
+          run: makeRun(),
+        });
+        assert.equal(
+          stageC,
+          "blocked",
+          "the contradiction ledger blocks the phase",
+        );
+        const deadlockC = readLatestDiagnosisForPhase(
+          rootContradictions,
+          PHASE_ID,
+        )!;
+        assert.ok((deadlockC.tags ?? []).includes("planning-deadlock"));
+        assert.match(deadlockC.title, /Planning deadlock \(contradictions\)/);
+        assert.equal(
+          (deadlockC.contradictions ?? []).length,
+          3,
+          "the contradiction set rides the deadlock diagnosis",
+        );
+      } finally {
+        rmSync(rootContradictions, { recursive: true, force: true });
+      }
+    } finally {
+      restore();
+      globalThis.fetch = originalFetch;
+      rmSync(rootAttempts, { recursive: true, force: true });
+    }
+  });
+
+  it("targeted section repair freezes verified sections byte-identical and fixes only the faulted one", async () => {
+    // The judge attributes its one binding gap to ## Automated Checks. The
+    // repair leg rewrites ONLY that section; every other section stays
+    // byte-frozen (full-document rewrites were regressing corrected faults).
+    const root = mkdtempSync(join(tmpdir(), "planning-section-repair-"));
+    const checkGap =
+      "Automated Checks never prove the widget renders — the greps only assert source text";
+    const fixedCheckMarker = "npx vitest run tests/unit/widget.render.test.ts";
+    const judgeCalls: Captured[] = [];
+    const restore = installFetchStub({
+      judgeCalls,
+      judge: ({ user }) =>
+        user.includes(fixedCheckMarker)
+          ? {
+              ok: true,
+              gaps: [],
+              suggestedFixes: [],
+              researchFaults: [],
+              draftFaults: [],
+              resolvedGaps: [checkGap],
+            }
+          : {
+              ok: false,
+              gaps: [checkGap],
+              suggestedFixes: ["Add a render-proving check"],
+              researchFaults: [],
+              draftFaults: [checkGap],
+              resolvedGaps: [],
+              gapsDetailed: [{ gap: checkGap, section: "Automated Checks" }],
+            } as JudgeVerdict,
+    });
+    const plannerCalls: string[] = [];
+    try {
+      writeFixture(root);
+      const project = makeProject(root);
+      const phase = makePhase();
+      const run = makeRun();
+      const phaseDir = join(root, ".slopcontrol", "phases", PHASE_ID);
+      const sectionReplacement = `## Automated Checks
+
+\`\`\`bash
+set -euo pipefail
+grep -qF 'StatusWidget' src/dashboard.tsx || exit 1
+grep -qE 'AssertionError|expected .* to be|expected .* not to be' tests/unit/widget.test.ts || exit 1
+${fixedCheckMarker} || exit 1
+\`\`\`
+
+PHASE_COMPLETE
+`;
+      const orchestrator = new ChangeOrchestrator({
+        dataDir: root,
+        registry: fakeRegistry(root),
+        agents: {
+          phasePlannerAgent: stubAgent(
+            (prompt) =>
+              prompt.includes("Rewrite ONLY these sections")
+                ? sectionReplacement
+                : PHASE_MD,
+            plannerCalls,
+            join(phaseDir, "PHASE.md"),
+          ),
+        } as unknown as OrchestratorAgents,
+      });
+
+      const stage = await orchestrator.draftPhase({ project, phase, run });
+      assert.equal(stage, "in_review", "the section repair closes the gap");
+
+      // The repair leg ran the SECTION prompt, not a full rewrite.
+      assert.equal(plannerCalls.length, 2, "draft + one section repair");
+      assert.match(plannerCalls[1]!, /Rewrite ONLY these sections/);
+      assert.match(plannerCalls[1]!, /FROZEN/);
+
+      // The spliced doc: faulted section carries the fix; every other
+      // section is byte-identical to the original draft.
+      const written = readPhaseDoc(root, PHASE_ID) ?? "";
+      assert.ok(written.includes(fixedCheckMarker));
+      const originalScope = PHASE_MD.split("## Success Criteria")[0]!;
+      assert.ok(
+        written.startsWith(originalScope.replace(/\s+$/, "").slice(0, 400)),
+        "preamble + Scope + File Changes stay byte-frozen",
+      );
+      const criteriaOf = (doc: string) =>
+        doc
+          .split("## Success Criteria")[1]!
+          .split("## Automated Checks")[0]!;
+      assert.equal(
+        criteriaOf(written),
+        criteriaOf(PHASE_MD),
+        "Success Criteria must be byte-frozen",
+      );
+      const deltasOf = (doc: string) => doc.split("## Blueprint Deltas")[1]!;
+      assert.equal(
+        deltasOf(written).replace(/PHASE_COMPLETE\s*$/, "").trim(),
+        deltasOf(PHASE_MD).replace(/PHASE_COMPLETE\s*$/, "").trim(),
+        "Blueprint Deltas must be byte-frozen",
+      );
     } finally {
       restore();
       globalThis.fetch = originalFetch;

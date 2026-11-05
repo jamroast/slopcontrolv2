@@ -44,6 +44,19 @@ export interface PlanningBudget {
    * boundaries (self-heal round tops, critic-loop judgement boundaries).
    */
   wallClockMs: number;
+  /**
+   * CROSS-RETRY cumulative draft attempts per phase. Per-attempt budgets
+   * (wallClockMs, selfHealRounds) reset on every retry_draft, so an operator
+   * agent re-issuing retry_draft defeats them; this envelope spans retries.
+   * Exceeding it escalates to a planning-deadlock blocked diagnosis.
+   */
+  phaseMaxAttempts: number;
+  /**
+   * CROSS-RETRY cumulative wall-clock per phase, anchored at the first
+   * planning failure (planningStartedAt). Exceeding it escalates to a
+   * planning-deadlock blocked diagnosis.
+   */
+  cumulativeMs: number;
 }
 
 export const DEFAULT_PLANNING_BUDGET: PlanningBudget = {
@@ -52,6 +65,11 @@ export const DEFAULT_PLANNING_BUDGET: PlanningBudget = {
   researchReruns: 2,
   // Generous default: a planning round runs several multi-minute agent turns.
   wallClockMs: 60 * 60 * 1000,
+  // Six full draft attempts across retries is a judgement impasse, not bad
+  // luck — escalate with the open ledger instead of a seventh blind retry.
+  phaseMaxAttempts: 6,
+  // Three hours of cumulative failing planning (the 228 incident ran 13h56m).
+  cumulativeMs: 3 * 60 * 60 * 1000,
 };
 
 const budgetEnvInt = (raw: string | undefined, fallback: number): number => {
@@ -80,6 +98,14 @@ export function resolvePlanningBudget(
     wallClockMs: budgetEnvInt(
       env.SLOPCONTROL_PLANNING_WALL_CLOCK_MS,
       DEFAULT_PLANNING_BUDGET.wallClockMs,
+    ),
+    phaseMaxAttempts: budgetEnvInt(
+      env.SLOPCONTROL_PLANNING_PHASE_MAX_ATTEMPTS,
+      DEFAULT_PLANNING_BUDGET.phaseMaxAttempts,
+    ),
+    cumulativeMs: budgetEnvInt(
+      env.SLOPCONTROL_PLANNING_CUMULATIVE_MS,
+      DEFAULT_PLANNING_BUDGET.cumulativeMs,
     ),
   };
 }
@@ -246,6 +272,188 @@ ${opts.research}`;
 
 const JUDGE_PARSE_OR_EMPTY_RE =
   /parse failed|empty content|timed out|no verdict/i;
+
+/* ------------------------------------------------------------------ */
+/* Section-scoped repair — rewrite only the judge-faulted sections.      */
+/* ------------------------------------------------------------------ */
+
+/** PHASE.md sections a section-scoped repair may rewrite (others frozen). */
+export const REPAIRABLE_PHASE_SECTIONS = [
+  "Scope",
+  "File Changes",
+  "Success Criteria",
+  "Automated Checks",
+  "Blueprint Deltas",
+] as const;
+
+/**
+ * Map a verdict's binding gaps to the PHASE.md sections whose rewrite closes
+ * them (judge-attributed via `gapsDetailed`). Returns null when any binding
+ * gap lacks a valid repairable-section attribution — the caller falls back
+ * to a full rewrite rather than guessing (never a keyword/regex mapping:
+ * section attribution is the judge's structured output, validated here).
+ */
+export function faultSectionsFromVerdict(verdict: {
+  gaps: string[];
+  gapsDetailed?: Array<{ gap: string; section: string }>;
+}): string[] | null {
+  if (verdict.gaps.length === 0 || !verdict.gapsDetailed?.length) return null;
+  const byGap = new Map(verdict.gapsDetailed.map((d) => [d.gap, d.section]));
+  const sections: string[] = [];
+  const seen = new Set<string>();
+  for (const gap of verdict.gaps) {
+    const raw = byGap.get(gap);
+    if (!raw) return null;
+    const name = raw.replace(/^#+\s*/, "").trim().toLowerCase();
+    const canonical = REPAIRABLE_PHASE_SECTIONS.find(
+      (s) => s.toLowerCase() === name,
+    );
+    if (!canonical) return null;
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      sections.push(canonical);
+    }
+  }
+  return sections;
+}
+
+/** One `## ` section of a markdown document. */
+export interface MarkdownSection {
+  /** Heading text without the leading `## ` (trimmed). */
+  heading: string;
+  /** Content after the heading line, up to (not incl.) the next `## ` or EOF. */
+  body: string;
+}
+
+/**
+ * Fence-aware `## ` splitter: headings inside ``` fences (heredocs, commented
+ * examples) never split. Structural markdown extraction only.
+ */
+export function splitMarkdownSections(doc: string): {
+  preamble: string;
+  sections: MarkdownSection[];
+} {
+  const lines = (doc ?? "").replace(/\r\n/g, "\n").split("\n");
+  const preamble: string[] = [];
+  const sections: MarkdownSection[] = [];
+  let inFence = false;
+  let current: MarkdownSection | null = null;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    if (!inFence && /^##\s+/.test(line)) {
+      current = { heading: line.replace(/^##\s+/, "").trim(), body: "" };
+      sections.push(current);
+      continue;
+    }
+    if (current) {
+      current.body += `${line}\n`;
+    } else {
+      preamble.push(line);
+    }
+  }
+  for (const section of sections) section.body = section.body.replace(/\s+$/, "");
+  return { preamble: preamble.join("\n").replace(/\s+$/, ""), sections };
+}
+
+/**
+ * Splice replacement sections into the current doc: allowed (faulted)
+ * sections are swapped wholesale; every other section stays byte-frozen.
+ * Returns null when a required replacement is missing — the caller falls
+ * back to a full rewrite.
+ */
+export function splicePhaseDocSections(opts: {
+  currentDoc: string;
+  replacementText: string;
+  /** Canonical section names allowed to change (fault attribution). */
+  sections: string[];
+}): { doc: string; replaced: string[] } | null {
+  const current = splitMarkdownSections(opts.currentDoc);
+  const replacement = splitMarkdownSections(opts.replacementText);
+  const allowed = new Map(
+    opts.sections.map((name) => [name.toLowerCase(), name] as const),
+  );
+  const replByKey = new Map(
+    replacement.sections.map((s) => [s.heading.toLowerCase(), s] as const),
+  );
+  const replaced: string[] = [];
+  const outSections: MarkdownSection[] = [];
+  for (const section of current.sections) {
+    const key = section.heading.toLowerCase();
+    const canonical = allowed.get(key);
+    if (!canonical) {
+      outSections.push(section);
+      continue;
+    }
+    const repl = replByKey.get(key);
+    if (!repl) return null;
+    outSections.push(repl);
+    replaced.push(canonical);
+  }
+  // A faulted section absent from the current doc must be supplied (append).
+  for (const [key, canonical] of allowed) {
+    if (current.sections.some((s) => s.heading.toLowerCase() === key)) continue;
+    const repl = replByKey.get(key);
+    if (!repl) return null;
+    outSections.push(repl);
+    replaced.push(canonical);
+  }
+  const doc = `${[
+    current.preamble,
+    ...outSections.map((s) => `## ${s.heading}\n${s.body}`),
+  ]
+    .filter((part) => part.trim().length > 0)
+    .join("\n\n")}\n`;
+  return { doc, replaced };
+}
+
+/**
+ * Section-scoped repair prompt: rewrite ONLY the judge-faulted sections.
+ * The frozen remainder of the document is not shown as editable output —
+ * the agent returns replacement section text, never the full doc.
+ */
+export function phaseQualitySectionRepairPrompt(opts: {
+  intentBlock: string;
+  description: string;
+  research: string;
+  judgeFeedback: string;
+  /** Canonical section names to rewrite (from faultSectionsFromVerdict). */
+  sections: string[];
+  /** Current full PHASE.md (context; only `sections` may change). */
+  currentDoc: string;
+  checkRules?: string;
+  correctedFacts?: CorrectedFact[];
+  priorJudgeIssues?: string[];
+}): string {
+  const corrected = formatCorrectedFactsBlock(opts.correctedFacts ?? []);
+  const verbatim = verbatimDirectivesFromJudgeIssues(opts.priorJudgeIssues ?? []);
+  const binding = bindingCorrectionsInstruction(opts.priorJudgeIssues ?? []);
+  const bindingLines = [verbatim, binding].filter(Boolean).join("");
+  const bindingSection = bindingLines ? `\n${bindingLines}` : "";
+  const sectionList = opts.sections.map((s) => `## ${s}`).join(", ");
+  return `Your previous PHASE.md failed the quality judge.
+${opts.judgeFeedback}
+${corrected}${bindingSection}
+Rewrite ONLY these sections of the existing PHASE.md: ${sectionList}
+Every other section is FROZEN — it already passed the judge and must not change.
+
+Output contract (strict):
+- Output ONLY the full replacement text for each listed section, each starting with its exact \`## <Name>\` heading.
+- Do NOT output any other section. Do NOT output the document title. No preamble, no commentary.
+- Do NOT call write_file — return the section markdown as your reply text.
+- Base content ONLY on the RESEARCH below; fix the cause, not the wording.
+${opts.intentBlock}
+${opts.checkRules ?? PLANNING_AUTOMATED_CHECKS_RULES}
+End with PHASE_COMPLETE.
+
+Description:
+${opts.description}
+
+Current PHASE.md (only the listed sections may change):
+${opts.currentDoc}
+
+Research:
+${opts.research}`;
+}
 
 /** True when a thrown judge error looks like JSON/empty/timeout infra, not content. */
 export function isPlanningJudgeParseFailure(err: unknown): boolean {
@@ -619,6 +827,30 @@ export function priorGapsAfterResolution(
   return priorGaps.filter((gap) => !resolved.has(normalizeGap(gap)));
 }
 
+/**
+ * Restrict a verdict to its binding gap set after reconciliation: gaps are
+ * replaced outright, and string-array attribution fields (researchFaults /
+ * draftFaults) are filtered to members of the binding set so fault routing
+ * cannot escalate on a contested (non-reproduced) gap.
+ */
+export function filterVerdictToBindingGaps<V extends { gaps: string[] }>(
+  verdict: V,
+  bindingGaps: string[],
+): V {
+  const binding = new Set(bindingGaps);
+  const out: V = { ...verdict, gaps: bindingGaps };
+  const record = out as unknown as Record<string, unknown>;
+  for (const key of ["researchFaults", "draftFaults"] as const) {
+    const value = record[key];
+    if (Array.isArray(value)) {
+      record[key] = value.filter(
+        (item): item is string => typeof item === "string" && binding.has(item),
+      );
+    }
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* Bounded critic loop — one primitive for judge→repair→re-judge legs. */
 /* ------------------------------------------------------------------ */
@@ -630,8 +862,28 @@ export interface CriticLoopVerdict {
   resolvedGaps?: string[];
 }
 
+/**
+ * Post-judgement reconciliation result (semantic gap match + arbitration):
+ * the binding gap set after contested findings are excluded.
+ */
+export interface CriticLoopReconcileResult {
+  /** Gaps that remain binding (contested/non-reproduced gaps removed). */
+  gaps: string[];
+  /** Gaps excluded because arbitration did not reproduce them (audit). */
+  contested?: string[];
+}
+
 export type CriticLoopOutcome<V extends CriticLoopVerdict> =
-  | { kind: "passed"; priorGaps: string[] }
+  | {
+      kind: "passed";
+      priorGaps: string[];
+      /**
+       * Gaps the arbiter excluded from the final rejecting verdict before it
+       * passed (set when the rejection was not reproduced — a "pass with
+       * note" the caller should log/persist for audit).
+       */
+      contested?: string[];
+    }
   /** Judge call threw after infra retries — hard infra failure, no verdict. */
   | { kind: "judge-error"; error: unknown; priorGaps: string[] }
   /** Judge degraded to an infra verdict (gaps carry transport messages). */
@@ -705,6 +957,22 @@ export async function runBoundedCriticLoop<V extends CriticLoopVerdict>(opts: {
    * when hit, the loop exits with "budget-exhausted" carrying the ledger.
    */
   deadlineMs?: number;
+  /**
+   * Post-judgement reconciliation (semantic gap identity + rejection
+   * arbitration). Runs after every failed verdict, before accumulation: the
+   * returned gaps REPLACE the verdict's binding set, and attribution arrays
+   * on the verdict (researchFaults/draftFaults when present) are filtered to
+   * the binding set. When every gap is excluded, the rejection was not
+   * reproduced — the loop passes with the contested list attached.
+   */
+  reconcileGaps?: (
+    priorGaps: string[],
+    verdict: V,
+  ) => Promise<CriticLoopReconcileResult>;
+  /** Called after reconciliation with the gap set that stayed binding. */
+  onReconciled?: (info: { kept: string[]; contested: string[] }) => void;
+  /** Called with the final (reconciled) verdict of every judgement. */
+  onVerdict?: (verdict: V) => void;
 }): Promise<CriticLoopOutcome<V>> {
   let priorGaps = [...opts.initialPriorGaps];
   let legRetries = 0;
@@ -721,8 +989,36 @@ export async function runBoundedCriticLoop<V extends CriticLoopVerdict>(opts: {
     if (judged.judgeInfraFailed) {
       return { kind: "infra-failed", gaps: judged.result.gaps, priorGaps };
     }
-    const verdict = judged.result;
-    if (verdict.ok) return { kind: "passed", priorGaps };
+    let verdict = judged.result;
+    if (verdict.ok) {
+      opts.onVerdict?.(verdict);
+      return { kind: "passed", priorGaps };
+    }
+    if (opts.reconcileGaps) {
+      let reconciled: CriticLoopReconcileResult;
+      try {
+        reconciled = await opts.reconcileGaps(priorGaps, verdict);
+      } catch (error) {
+        // A persistently-failing reconciler fails CLOSED (its own bounded
+        // retry ladder already ran) — surface it exactly like a judge infra
+        // error, never as a silent pass or a run-crashing exception.
+        return { kind: "judge-error", error, priorGaps };
+      }
+      const binding = reconciled.gaps;
+      const contested = reconciled.contested ?? [];
+      if (binding.length !== verdict.gaps.length || contested.length > 0) {
+        verdict = filterVerdictToBindingGaps(verdict, binding);
+        opts.onReconciled?.({ kept: binding, contested });
+      }
+      if (binding.length === 0) {
+        // The whole rejection was contested away — the judge's findings were
+        // not independently reproduced. Pass with the audit trail attached;
+        // the caller logs/persists the contested set (never silent).
+        opts.onVerdict?.(verdict);
+        return { kind: "passed", priorGaps, contested };
+      }
+    }
+    opts.onVerdict?.(verdict);
 
     // Accumulate the running convergence set: union the prior seed with this
     // verdict's (filtered) gaps, dedupe, then subtract verified-resolved.
