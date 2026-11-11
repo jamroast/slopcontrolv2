@@ -389,6 +389,49 @@ export function isClickNavigateAsk(description: string): boolean {
   );
 }
 
+/**
+ * Strong signals that an ask is backend/chat-tool/API/library work with no web
+ * UI surface. Never sufficient on their own — the veto set below wins.
+ */
+const BACKEND_NO_UI_STRONG_RE =
+  /\b(?:no\s+(?:web\s+)?ui|backend|chat[-\s]?tools?|tool\s+registry|server[-\s]side|uiMount:\s*n\s*\/\s*a|dashboard\s+files?\s+frozen)\b/i;
+
+/** Explicit page mount at `/dashboard/chat` with write-tools + typed-form CRUD. */
+const DASHBOARD_CHAT_PATH_RE = /\/dashboard\/chat\b/i;
+const WRITE_TOOLS_TYPED_FORM_RE =
+  /\bwrite\s+tools?\b[\s\S]{0,160}\btyped[-\s]?forms?\b/i;
+
+/**
+ * True when an ask is backend / chat-tool / API / library work with NO web UI
+ * surface, so it must never mint a fill/submit interaction contract nor inherit
+ * a `refinementOf` link to a prior UI phase.
+ *
+ * Contract: strong signals are **necessary** but the veto set is evaluated
+ * FIRST — a brief that carries a strong backend signal *and* form/mount
+ * language (forms, composer, bubbles, or an explicit `/dashboard/chat`
+ * write-tools + typed-form CRUD page) stays a UI ask. Weak keywords alone
+ * (`API`, `namespace`, `seed`, `endpoint`) are never sufficient.
+ */
+export function isBackendNoUiAsk(description: string): boolean {
+  const text = description ?? "";
+  if (!text.trim()) return false;
+
+  // Veto set — evaluated BEFORE strong-signal classification.
+  // Form / skill / workflow context keeps the interactive surface.
+  if (FORM_CONTEXT_RE.test(text)) return false;
+  // Direct mount words keep the interactive surface.
+  if (COMPOSER_RE.test(text) || BUBBLE_RE.test(text)) return false;
+  // Explicit `/dashboard/chat` page mount with write-tools + typed-form CRUD.
+  if (
+    DASHBOARD_CHAT_PATH_RE.test(text) &&
+    WRITE_TOOLS_TYPED_FORM_RE.test(text)
+  ) {
+    return false;
+  }
+
+  return BACKEND_NO_UI_STRONG_RE.test(text);
+}
+
 export type InteractionProofKind = "form-submit" | "click-navigate" | "none";
 
 /** Which draft proofs PHASE.md must include for this Intent's interaction. */
@@ -551,13 +594,26 @@ export function finalizeChangeIntent(
     if (uiMount === "n/a") uiMount = "page";
   }
 
+  // Backend / chat-tool / API / library asks with no web UI surface: coerce
+  // BEFORE `allowInteraction` / prior-mount inheritance so they never mint a
+  // fill+submit contract or inherit `refinementOf` from a prior UI phase.
+  const backendNoUi = isBackendNoUiAsk(operatorBody);
+  if (backendNoUi) {
+    changeKind = "backend";
+    needsInteraction = false;
+    uiMount = "n/a";
+    refinementOf = [];
+  }
+
   const allowInteraction =
+    !backendNoUi &&
     changeKind !== "chrome-hide" &&
     changeKind !== "backend" &&
     changeKind !== "specification" &&
     (changeKind === "engagement" || needsInteraction);
 
   const resolvePriorMount = (): void => {
+    if (backendNoUi) return;
     if (!opts.projectRoot || refinementOf.length > 0) return;
     const prior = findPriorUiMountIntent(opts.projectRoot, opts.phaseId);
     if (prior) {
@@ -603,9 +659,12 @@ export function finalizeChangeIntent(
 
   const title = firstSentenceOrClause(raw.title, 120);
   const goal = clipAtWord(raw.goal, 800);
-  const interaction = allowInteraction
-    ? defaultInteractionContract(uiMount === "n/a" ? "composer" : uiMount)
-    : undefined;
+  // Hard guard: an `n/a` mount never reaches the `n/a → "composer"` fallback
+  // (coerced-backend phases yield `interaction === undefined`).
+  const interaction =
+    allowInteraction && uiMount !== "n/a"
+      ? defaultInteractionContract(uiMount)
+      : undefined;
 
   const themeWiringOnly = Boolean(raw.themeWiringOnly);
   const stockAdoption = Boolean(raw.stockAdoption);
@@ -647,7 +706,10 @@ export function extractChangeIntent(
   const failureEngagement =
     ENGAGEMENT_FAILURE_RE.test(heuristicText) || INERT_FORM_RE.test(heuristicText);
   const chromeOnly = isChromeHideAsk(heuristicText) && !failureEngagement;
-  const wantsIx = needsInteractionContract(heuristicText);
+  // Backend / chat-tool asks with no web UI surface never want an interaction
+  // contract (finalizeChangeIntent re-applies this coercion deterministically).
+  const backendNoUi = isBackendNoUiAsk(heuristicText);
+  const wantsIx = !backendNoUi && needsInteractionContract(heuristicText);
 
   const titleSource =
     stripMetaPromotePreamble(
@@ -667,7 +729,7 @@ export function extractChangeIntent(
     }
   }
 
-  let uiMount = inferUiMountFromText(heuristicText);
+  let uiMount = backendNoUi ? "n/a" : inferUiMountFromText(heuristicText);
   let refinementOf: string[] = [];
 
   if (wantsIx) {
@@ -976,9 +1038,18 @@ export function isChangeIntentWeak(
     isSpecificationAsk(op) &&
     (existing.changeKind === "engagement" ||
       (existing.changeKind === "other" && Boolean(existing.interaction)));
+  // Backend / chat-tool brief misclassified as engagement/UI, or carrying a
+  // stale interaction contract / prior-mount refinement → re-enter classification.
+  const backendAsk =
+    isBackendNoUiAsk(op) &&
+    (existing.changeKind !== "backend" ||
+      Boolean(existing.interaction) ||
+      existing.uiMount !== "n/a" ||
+      existing.refinementOf.length > 0);
   return (
     !existing.changeKind ||
-    (existing.uiMount === "n/a" && (needsIx || chromeOnly)) ||
+    (existing.uiMount === "n/a" &&
+      (needsIx || (chromeOnly && existing.changeKind !== "backend"))) ||
     (needsIx && !existing.interaction) ||
     (chromeOnly && Boolean(existing.interaction)) ||
     (chromeOnly && existing.changeKind !== "chrome-hide") ||
@@ -987,6 +1058,7 @@ export function isChangeIntentWeak(
     assetSwapMisclassed ||
     spuriousInteraction ||
     specMisclassed ||
+    backendAsk ||
     weakMustNot ||
     weakTitle
   );

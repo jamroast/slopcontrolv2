@@ -22,6 +22,7 @@ import {
   snapshotFileStats,
   ChangeIntentLlmOutputSchema,
   interactionProofKind,
+  isBackendNoUiAsk,
   isClickNavigateAsk,
   isSpecificationAsk,
   needsInteractionContract,
@@ -508,6 +509,88 @@ The dynamic forms for the chat are working. As I go through the process the chat
     assert.equal(intent.changeKind, "specification");
     assert.equal(intent.uiMount, "n/a");
     assert.equal(intent.interaction, undefined);
+  });
+
+  it("finalizeChangeIntent coerces a backend/chat-tool ask before prior-mount inheritance", () => {
+    const dir = mkdtempSync(join(tmpdir(), "slop-backend-intent-"));
+    try {
+      // Prior UI phase — must NOT be inherited as uiMount / refinementOf.
+      const priorPhase = "01-composer-form";
+      mkdirSync(join(dir, ".slopcontrol", "phases", priorPhase), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(dir, ".slopcontrol", "phases", priorPhase, "INTENT.json"),
+        JSON.stringify({
+          title: "Composer form",
+          goal: "Users fill and submit the composer form.",
+          uiMount: "composer",
+          changeKind: "engagement",
+          refinementOf: [],
+          supersedes: [],
+          mustNot: [],
+          rawDescription: "composer form",
+        }),
+      );
+      const desc =
+        "Add a chat tool and server-side tool registry — no web UI, dashboard files frozen — so the agent can list and run tools over the API. uiMount: n/a";
+      assert.equal(isBackendNoUiAsk(desc), true);
+      const intent = finalizeChangeIntent(
+        ChangeIntentLlmOutputSchema.parse({
+          title: "Add chat tool and tool registry",
+          goal: "Register server-side chat tools so the agent can list and run them.",
+          uiMount: "composer",
+          changeKind: "engagement",
+          needsInteraction: true,
+        }),
+        { description: desc, projectRoot: dir, phaseId: "02-backend" },
+      );
+      assert.equal(intent.changeKind, "backend");
+      assert.equal(intent.uiMount, "n/a");
+      assert.equal(intent.interaction, undefined);
+      assert.deepEqual(intent.refinementOf, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isBackendNoUiAsk vetoes a strong-signal brief that also carries a /dashboard/chat form phrase", () => {
+    const desc =
+      "Add a chat tool and server-side tool registry — no web UI, dashboard files frozen — and write tools and typed-form CRUD at /dashboard/chat.";
+    // Veto set must win over the strong backend signals.
+    assert.equal(isBackendNoUiAsk(desc), false);
+    const intent = finalizeChangeIntent(
+      ChangeIntentLlmOutputSchema.parse({
+        title: "Write tools and typed-form CRUD at /dashboard/chat",
+        goal: "Users add write tools and edit typed forms at /dashboard/chat.",
+        uiMount: "page",
+        changeKind: "engagement",
+        needsInteraction: true,
+      }),
+      { description: desc },
+    );
+    assert.equal(intent.uiMount, "page");
+    assert.notEqual(intent.changeKind, "backend");
+    assert.equal(interactionProofKind(intent), "form-submit");
+  });
+
+  it("/dashboard/chat write-tools + typed-form CRUD stays page + form-submit", () => {
+    const desc =
+      "Add server-side write tools and typed-form CRUD at /dashboard/chat.";
+    assert.equal(isBackendNoUiAsk(desc), false);
+    const intent = finalizeChangeIntent(
+      ChangeIntentLlmOutputSchema.parse({
+        title: "Write tools and typed-form CRUD at /dashboard/chat",
+        goal: "Users add write tools and edit typed forms at /dashboard/chat.",
+        uiMount: "page",
+        changeKind: "engagement",
+        needsInteraction: true,
+      }),
+      { description: desc },
+    );
+    assert.equal(intent.uiMount, "page");
+    assert.equal(intent.changeKind, "engagement");
+    assert.equal(interactionProofKind(intent), "form-submit");
   });
 
   it("finalizeChangeIntent: other trusts LLM needsInteraction (no description regex veto)", () => {
