@@ -59,6 +59,7 @@ export * from "./project-conventions.js";
 export * from "./build-process-config.js";
 export * from "./verify-recovery-execute.js";
 export * from "./verify-recovery-evidence.js";
+export * from "./e2e-detect.js";
 export * from "./verify-doc-revision.js";
 export * from "./revision-outcome.js";
 export * from "./planning-gate.js";

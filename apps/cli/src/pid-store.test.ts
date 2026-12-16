@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
 import {
   groupByPgid,
   parseOwnedProcesses,
+  pidListeningOnPort,
   selfPreserveIds,
 } from "./pid-store.js";
 
@@ -71,4 +74,29 @@ describe("groupByPgid", () => {
     assert.equal(groups.get(6552)?.length, 2);
     assert.equal(groups.get(95743)?.length, 1);
   });
+});
+
+describe("pidListeningOnPort", () => {
+  it(
+    "resolves system tools even when PATH omits the sbin dirs",
+    { skip: process.platform === "win32" },
+    async () => {
+      const server = createServer((_req, res) => {
+        res.writeHead(200).end("ok");
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      const { port } = server.address() as AddressInfo;
+      const savedPath = process.env.PATH;
+      try {
+        // macOS ships `lsof` in /usr/sbin; restricted environments (agent
+        // sandboxes, launchd, minimal CI) may omit it from PATH. A bare
+        // `lsof` then exits 127 and external pid adoption breaks.
+        process.env.PATH = "/usr/bin:/bin";
+        assert.equal(pidListeningOnPort(port), process.pid);
+      } finally {
+        process.env.PATH = savedPath;
+        server.close();
+      }
+    },
+  );
 });
