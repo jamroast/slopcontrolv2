@@ -735,6 +735,277 @@ awk '/x/,/y/' file.ts | grep -q 'a.*b.*c' || exit 1`);
     }
   });
 
+  it("runs the project's E2E suite during the worktree full gate", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-run-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test", "test:e2e": "node e2e.js" } }),
+      );
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc("echo auto-ok"),
+        root,
+        {
+          mode: "verify",
+          skipPhaseDocValidation: true,
+          runner: async (command) => {
+            calls.push(command);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, true, result.output);
+      assert.ok(
+        calls.includes("npm run test:e2e"),
+        `expected E2E suite to run: ${calls.join(" | ")}`,
+      );
+      // Ordered right after the unit suite.
+      assert.ok(
+        calls.indexOf("npm run test:e2e") > calls.indexOf("echo tests-ok"),
+        `E2E must follow testCommand: ${calls.join(" | ")}`,
+      );
+      const e2eStep = result.steps.find((s) => s.name === "e2e");
+      assert.ok(e2eStep, "expected an e2e step");
+      assert.equal(e2eStep?.exitCode, 0);
+      assert.equal(e2eStep?.command, "npm run test:e2e");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the project's E2E suite during the confirmatory root verify", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-confirmatory-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test", "test:e2e": "node e2e.js" } }),
+      );
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(fakeProject(root), validPhaseDoc(), root, {
+        mode: "verify",
+        // Dual gate: the E2E step must not be gated behind !confirmatory.
+        confirmatory: true,
+        skipPhaseDocValidation: true,
+        runner: async (command) => {
+          calls.push(command);
+          return { output: "ok\n", exitCode: 0 };
+        },
+      });
+      assert.equal(result.ok, true, result.output);
+      assert.ok(
+        calls.includes("npm run test:e2e"),
+        `expected E2E suite in confirmatory verify: ${calls.join(" | ")}`,
+      );
+      assert.equal(
+        result.steps.find((s) => s.name === "e2e")?.exitCode,
+        0,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails verify when the E2E suite exits non-zero", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-fail-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test", "test:e2e": "node e2e.js" } }),
+      );
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const result = await runSuccessChecks(fakeProject(root), validPhaseDoc(), root, {
+        mode: "verify",
+        skipPhaseDocValidation: true,
+        runner: async (command) => {
+          if (command === "npm run test:e2e") {
+            return { output: "1 e2e spec failed\n", exitCode: 1 };
+          }
+          return { output: "ok\n", exitCode: 0 };
+        },
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.firstFailure?.name, "e2e");
+      assert.equal(result.firstFailure?.command, "npm run test:e2e");
+      assert.match(result.firstFailure?.output ?? "", /1 e2e spec failed/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the Playwright runner when only a Playwright config exists", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-playwright-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test" } }),
+      );
+      writeFileSync(join(root, "playwright.config.ts"), "export default {};\n");
+      writeFileSync(join(root, "pnpm-lock.yaml"), "");
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc("echo auto-ok"),
+        root,
+        {
+          mode: "verify",
+          skipPhaseDocValidation: true,
+          runner: async (command) => {
+            calls.push(command);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, true, result.output);
+      assert.ok(
+        calls.includes("pnpm exec playwright test"),
+        `expected Playwright runner via detected package manager: ${calls.join(" | ")}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses the testCommand runner env overlay for the E2E step", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-env-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test", "test:e2e": "node e2e.js" } }),
+      );
+      // Resolved project env (.env is in the stack) is overlaid on every runner call.
+      writeFileSync(join(root, ".env"), "SLOP_E2E_ENV_SENTINEL=on\n");
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const envByCommand = new Map<string, NodeJS.ProcessEnv | undefined>();
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc("echo auto-ok"),
+        root,
+        {
+          mode: "verify",
+          skipPhaseDocValidation: true,
+          runner: async (command, _cwd, env) => {
+            envByCommand.set(command, env);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, true, result.output);
+      const testEnv = envByCommand.get("echo tests-ok");
+      const e2eEnv = envByCommand.get("npm run test:e2e");
+      assert.ok(testEnv, "testCommand must run through the overlaid runner");
+      assert.ok(e2eEnv, "E2E step must run through the same runner");
+      assert.equal(e2eEnv?.SLOP_E2E_ENV_SENTINEL, "on");
+      // Same env overlay (project env + LLM profile), not a bare process.env.
+      assert.deepEqual(e2eEnv, testEnv);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers the project's own e2eCommand over detected conventions", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-config-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test", "test:e2e": "node e2e.js" } }),
+      );
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+        e2eCommand: "make e2e",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc("echo auto-ok"),
+        root,
+        {
+          mode: "verify",
+          skipPhaseDocValidation: true,
+          runner: async (command) => {
+            calls.push(command);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, true, result.output);
+      assert.ok(calls.includes("make e2e"), `expected e2eCommand verbatim: ${calls.join(" | ")}`);
+      assert.ok(!calls.includes("npm run test:e2e"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips the E2E step without failing verify when no entrypoint exists", async () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-e2e-none-"));
+    try {
+      mkdirSync(join(root, ".slopcontrol"), { recursive: true });
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ scripts: { test: "node --test" } }),
+      );
+      writeConfig(root, {
+        buildCommand: "echo build-ok",
+        testCommand: "echo tests-ok",
+      });
+      const calls: string[] = [];
+      const result = await runSuccessChecks(
+        fakeProject(root),
+        validPhaseDoc("echo auto-ok"),
+        root,
+        {
+          mode: "verify",
+          skipPhaseDocValidation: true,
+          runner: async (command) => {
+            calls.push(command);
+            return { output: "ok\n", exitCode: 0 };
+          },
+        },
+      );
+      assert.equal(result.ok, true, result.output);
+      const e2eStep = result.steps.find((s) => s.name === "e2e");
+      assert.ok(e2eStep, "expected a skip e2e step");
+      assert.equal(e2eStep?.exitCode, 0);
+      assert.match(e2eStep?.output ?? "", /E2E suite skipped: no E2E entrypoint detected/);
+      assert.match(e2eStep?.output ?? "", /no e2eCommand/);
+      assert.match(e2eStep?.output ?? "", /no test:e2e script/);
+      assert.match(e2eStep?.output ?? "", /no Playwright config/);
+      assert.ok(!calls.includes("npm run test:e2e"));
+      assert.ok(
+        !calls.some((c) => /playwright test/.test(c)),
+        `must not invent an E2E run: ${calls.join(" | ")}`,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("build mode fails fast with the worktree path and package.json when the manifest is missing", async () => {
     const root = mkdtempSync(join(tmpdir(), "slop-build-nomanifest-"));
     try {

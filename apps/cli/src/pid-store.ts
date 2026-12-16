@@ -173,9 +173,31 @@ export function groupByPgid(rows: SweptProcess[]): Map<number, SweptProcess[]> {
   return map;
 }
 
+/**
+ * Standard system binary dirs. macOS keeps network tools (`lsof`, `netstat`)
+ * in `/usr/sbin`, which restricted environments (agent sandboxes, launchd,
+ * minimal CI images) may leave out of the inherited PATH — a bare `lsof`
+ * then exits 127 and pid adoption silently returns undefined.
+ */
+const SYSTEM_BIN_DIRS = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
+
+function execPath(): string {
+  const current = process.env.PATH ?? "";
+  const parts = current.split(":").filter(Boolean);
+  for (const dir of SYSTEM_BIN_DIRS) {
+    // Append (never prepend) so the caller's PATH precedence is preserved.
+    if (existsSync(dir) && !parts.includes(dir)) parts.push(dir);
+  }
+  return parts.join(":");
+}
+
 function execOut(cmd: string): string {
   try {
-    return execSync(cmd, { encoding: "utf-8", maxBuffer: 16 * 1024 * 1024 });
+    return execSync(cmd, {
+      encoding: "utf-8",
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, PATH: execPath() },
+    });
   } catch {
     return "";
   }

@@ -699,6 +699,12 @@ export const ProjectConfigSchema = z.object({
   /** Optional post-build verification (e.g. docker compose + SQL probe) */
   verifyCommand: z.string().optional(),
   /**
+   * Optional project-declared browser E2E invocation (handles its own test
+   * DB/setup). When unset, verify falls back to a generic `test:e2e` script
+   * or a Playwright config resolved through the project package manager.
+   */
+  e2eCommand: z.string().optional(),
+  /**
    * Optional command run before root testCommand during verify
    * (e.g. ensure Postgres is healthy). Exit non-zero = infra failure.
    */

@@ -24,6 +24,7 @@ import {
   collectImplementationStyleEvidence,
   componentStyleClassNames,
   createDefaultCheckRegistry,
+  detectE2eInvocation,
   ensureTestServices,
   extractCheckCells,
   fileChangesDeclaresProductCode,
@@ -709,6 +710,33 @@ export async function runSuccessChecks(
       );
     }
     steps.push(step);
+  }
+
+  // Browser E2E suite: resolved generically (project e2eCommand → test:e2e
+  // script → Playwright config). Runs in BOTH the worktree full gate and the
+  // post-merge confirmatory root verify — a project's browser specs must not
+  // merge unrun. A failing suite fails verify; no entrypoint only notes it.
+  if (runTestStep && config.runTestsOnComplete !== false) {
+    const e2e = detectE2eInvocation(cwd, config);
+    if (e2e.kind === "command") {
+      const e2eRun = await runner(e2e.command, cwd);
+      const step: SuccessCheckStep = {
+        name: "e2e",
+        command: e2e.command,
+        exitCode: e2eRun.exitCode,
+        output: e2eRun.output,
+      };
+      parts.push(`e2e (${e2e.command}):\n${e2eRun.output}`);
+      if (e2eRun.exitCode !== 0) {
+        return failResult(parts.slice(0, -1), steps, step);
+      }
+      steps.push(step);
+    } else {
+      const note =
+        "E2E suite skipped: no E2E entrypoint detected — no e2eCommand configured, no test:e2e script in package.json, and no Playwright config file present (the project has no browser E2E suite to run).";
+      parts.push(note);
+      steps.push({ name: "e2e", exitCode: 0, output: note });
+    }
   }
 
   if (runTestStep && opts?.confirmatory) {
