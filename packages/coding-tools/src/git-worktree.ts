@@ -919,18 +919,42 @@ function assertFreshWorktree(worktreePath: string, branch: string): void {
 }
 
 /**
+ * Relative paths tracked by git at the project root.
+ *
+ * Fail-open: when git is unavailable or refuses (defensive — the caller already
+ * asserted a git repo), return an empty set so the manifest guard asserts
+ * nothing rather than blocking a run on unprovable evidence.
+ */
+function listTrackedPaths(projectRoot: string): Set<string> {
+  const tracked = runGitAllowFail(projectRoot, ["ls-files"]);
+  if (!tracked.ok) return new Set();
+  return new Set(
+    tracked.stdout
+      .split("\n")
+      .map((line) => normalizeStatusPath(line))
+      .filter(Boolean),
+  );
+}
+
+/**
  * Manifest-driven precondition for finishing a worktree. Uses the project's
- * detected manifests (`detectBuildToolchain(projectRoot).matched`) and asserts
- * the worktree copy of each one exists. Root-relative and manifest-driven, so
- * greenfield repos (empty `matched`) pass and non-node ecosystems are covered —
- * never an unconditional absolute `package.json` assert.
+ * detected manifests (`detectBuildToolchain(projectRoot).matched`), filtered to
+ * files git actually tracks at the project root, and asserts the worktree copy
+ * of each one exists. Untracked strays (e.g. a `pnpm-lock.yaml` minted by a
+ * stray install) are not part of the repo and must not refuse a fresh
+ * worktree — they would never materialize in one. Root-relative and
+ * manifest-driven, so greenfield repos (empty `matched`) pass and non-node
+ * ecosystems are covered — never an unconditional absolute `package.json`
+ * assert.
  */
 function assertWorktreeManifests(
   projectRoot: string,
   worktreePath: string,
 ): void {
   const { matched } = detectBuildToolchain(projectRoot);
+  const tracked = listTrackedPaths(projectRoot);
   for (const manifest of matched) {
+    if (!tracked.has(manifest)) continue;
     if (!existsSync(join(worktreePath, manifest))) {
       throw worktreeRefusal(
         "finish",
