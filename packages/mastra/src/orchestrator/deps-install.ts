@@ -1,4 +1,8 @@
-import { dependencyInstallRootIsSymlink } from "@slopcontrol/artifacts";
+import {
+  dependencyInstallRootIsSymlink,
+  toolchainInstallCmd,
+} from "@slopcontrol/artifacts";
+import type { BuildToolchainSpec } from "@slopcontrol/types";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -25,9 +29,43 @@ export function detectPackageManager(cwd: string): PackageManager {
 }
 
 /**
- * Install command for the project cwd (frozen when a lockfile is present).
+ * Install command for the project's DECLARED build toolchain (frozen form).
+ *
+ * Declared toolchains are authoritative: a project that declares npm must not
+ * be installed with pnpm just because a stray, untracked `pnpm-lock.yaml`
+ * happens to sit on disk. Returns null when the spec declares no install
+ * command, so callers can fall back to on-disk sniffing.
  */
-export function depsInstallCommand(cwd: string): string {
+function declaredInstallCommand(spec: BuildToolchainSpec): string | null {
+  const frozen = toolchainInstallCmd(spec, { frozen: true });
+  if (!frozen || frozen.length === 0) return null;
+  const cmd = frozen.join(" ");
+  if (spec.kind === "node-pnpm") {
+    // CI=1 suppresses pnpm's interactive prompts (same reason as sniffed pnpm).
+    return `CI=1 ${cmd}`;
+  }
+  if (spec.kind === "node-npm") {
+    // npm-ci semantics: never prompt/audit/fund during orchestrated installs.
+    return `${cmd} --no-audit --no-fund`;
+  }
+  return cmd;
+}
+
+/**
+ * Install command for the project cwd (frozen when a lockfile is present).
+ *
+ * When `declared` is provided (the project's resolved build toolchain), its
+ * frozen install command wins over on-disk lockfile sniffing. Without it the
+ * behavior is unchanged: sniff `package.json#packageManager` then lockfiles.
+ */
+export function depsInstallCommand(
+  cwd: string,
+  declared?: BuildToolchainSpec | null,
+): string {
+  if (declared) {
+    const declaredCmd = declaredInstallCommand(declared);
+    if (declaredCmd) return declaredCmd;
+  }
   const manager = detectPackageManager(cwd);
   if (manager === "pnpm") {
     const cmd = existsSync(join(cwd, "pnpm-lock.yaml"))
@@ -66,7 +104,7 @@ function manifestPaths(cwd: string): string[] {
  */
 export function needsDepsInstall(
   cwd: string,
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; declared?: BuildToolchainSpec | null },
 ): boolean {
   if (!existsSync(join(cwd, "package.json"))) return false;
   if (opts?.force) return true;

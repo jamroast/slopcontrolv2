@@ -50,6 +50,22 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
+/**
+ * Install a `post-checkout` hook that deletes `rel` from any newly checked-out
+ * worktree. Simulates a tracked manifest that fails to materialize in a fresh
+ * worktree (partial checkout / hook-mangled tree) — the only case the manifest
+ * parity guard should still refuse.
+ */
+function installPostCheckoutRemovalHook(root: string, rel: string): void {
+  const hooks = join(root, ".git", "hooks");
+  mkdirSync(hooks, { recursive: true });
+  writeFileSync(
+    join(hooks, "post-checkout"),
+    `#!/bin/sh\nrm -f "$(git rev-parse --show-toplevel)/${rel}"\n`,
+    { mode: 0o755 },
+  );
+}
+
 describe("@slopcontrol/coding-tools", () => {
   it("keeps OpenRouter slugs on the openrouter provider", () => {
     const model = toOpenCodeModel(
@@ -1716,21 +1732,22 @@ None.
     }
   });
 
-  it("ensurePhaseWorktree refuses a worktree missing a detected manifest", () => {
+  it("ensurePhaseWorktree refuses a worktree missing a git-tracked manifest", () => {
     const root = mkdtempSync(join(tmpdir(), "slop-wt-manifest-"));
     const dataDir = mkdtempSync(join(tmpdir(), "slop-data-manifest-"));
     try {
       git(root, ["init"]);
       git(root, ["checkout", "-b", "main"]);
       writeFileSync(join(root, "README.md"), "# demo\n");
-      // Keep the manifest out of git so the fresh worktree never gets a copy.
-      writeFileSync(join(root, ".gitignore"), "package.json\n");
-      git(root, ["add", "-A"]);
-      git(root, ["commit", "-m", "init"]);
+      // Tracked manifest: it MUST materialize in a fresh worktree.
       writeFileSync(
         join(root, "package.json"),
         JSON.stringify({ name: "demo" }, null, 2) + "\n",
       );
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+      // ...which a post-checkout hook then strips from the fresh checkout.
+      installPostCheckoutRemovalHook(root, "package.json");
 
       const projectId = "proj-manifest";
       const phaseId = "07-manifest-missing";
@@ -1751,6 +1768,40 @@ None.
       // The freshly created worktree is left for manual repair, un-reset.
       assert.ok(existsSync(worktreePath));
       assert.equal(existsSync(join(worktreePath, "package.json")), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ensurePhaseWorktree ignores untracked manifests (stray lockfile) at the project root", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-untracked-manifest-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-untracked-manifest-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# demo\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+
+      // A stray install left these untracked: pnpm-lock.yaml wins the toolchain
+      // sniff and package.json is a matched manifest, but neither is tracked —
+      // so neither can ever appear in a fresh worktree, and neither may block it.
+      writeFileSync(join(root, "package.json"), JSON.stringify({ name: "demo" }));
+      writeFileSync(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+      assert.deepEqual(detectBuildToolchain(root).matched, [
+        "pnpm-lock.yaml",
+        "package.json",
+      ]);
+
+      const wt = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId: "proj-untracked-manifest",
+        phaseId: "07-untracked-manifest",
+        dataDir,
+      });
+      assert.ok(existsSync(wt.path));
+      assert.equal(existsSync(join(wt.path, "pnpm-lock.yaml")), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
@@ -1778,16 +1829,17 @@ None.
       });
       assert.ok(existsSync(join(ok.path, "Cargo.toml")));
 
-      // The same manifest missing from the fresh checkout is refused.
+      // The same manifest missing from the fresh checkout is refused — even
+      // though it is git-tracked (a post-checkout hook strips it here).
       const goRoot = mkdtempSync(join(tmpdir(), "slop-wt-manifest-go-"));
       try {
         git(goRoot, ["init"]);
         git(goRoot, ["checkout", "-b", "main"]);
         writeFileSync(join(goRoot, "README.md"), "# go demo\n");
-        writeFileSync(join(goRoot, ".gitignore"), "go.mod\n");
+        writeFileSync(join(goRoot, "go.mod"), "module demo\n");
         git(goRoot, ["add", "-A"]);
         git(goRoot, ["commit", "-m", "init"]);
-        writeFileSync(join(goRoot, "go.mod"), "module demo\n");
+        installPostCheckoutRemovalHook(goRoot, "go.mod");
 
         assert.throws(
           () =>

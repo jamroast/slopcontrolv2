@@ -36,6 +36,7 @@ import {
   readProjectConfig,
   resolveLlmTestEnvWithProbe,
   resolveProjectEnv,
+  resolveProjectToolchain,
   runVerifyPreflight,
   scrubIsolationKeysFromEnvRecord,
   scrubIsolationKeysFromProcessEnv,
@@ -409,6 +410,14 @@ export async function runSuccessChecks(
 ): Promise<SuccessCheckResult> {
   const mode = opts?.mode ?? "full";
   const config = readProjectConfig(project.rootPath);
+  // The DECLARED build toolchain wins over on-disk lockfile sniffing: an npm
+  // project must not be installed with pnpm (which would mint a stray
+  // pnpm-lock.yaml) just because a lockfile is lying around. `source ===
+  // "none"` resolves to null → helpers fall back to sniffing.
+  const declaredToolchain = resolveProjectToolchain({
+    projectRoot: project.rootPath,
+    configured: config.toolchain,
+  }).spec;
   const parts: string[] = [];
   const steps: SuccessCheckStep[] = [];
   const runBuildStep = mode === "full" || mode === "build";
@@ -508,11 +517,14 @@ export async function runSuccessChecks(
   const tryDepsInstall = async (): Promise<SuccessCheckResult | null> => {
     if (depsInstalledThisPass) return null;
     if (
-      !needsDepsInstall(cwd, { force: opts?.forceDepsInstall === true })
+      !needsDepsInstall(cwd, {
+        force: opts?.forceDepsInstall === true,
+        declared: declaredToolchain ?? undefined,
+      })
     ) {
       return null;
     }
-    const installCmd = depsInstallCommand(cwd);
+    const installCmd = depsInstallCommand(cwd, declaredToolchain ?? undefined);
     const install = await runner(installCmd, cwd);
     const installStep: SuccessCheckStep = {
       name: "deps-install",
