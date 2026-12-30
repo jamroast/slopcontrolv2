@@ -152,6 +152,9 @@ export function detectBuildToolchain(projectRoot: string): ToolchainDetectHint {
   else if (has("Cargo.toml")) kind = "rust-cargo";
   else if (has("pyproject.toml") || has("requirements.txt")) kind = "python";
   else if (has("go.mod")) kind = "go";
+  // Cargo.lock is a manifest for worktree parity only when it belongs to a
+  // cargo project — a stray lockfile without Cargo.toml is not evidence.
+  if (has("Cargo.toml") && has("Cargo.lock")) matched.push("Cargo.lock");
   return { kind, matched, hasDefaultSpec: kind in DEFAULT_SPECS };
 }
 
@@ -241,7 +244,7 @@ export function toolchainLintCmd(spec: BuildToolchainSpec): string[] | null {
  * right after a phase merge, so auto-publish bump steps fail. Normalize at
  * resolve time so drifted configs keep working.
  */
-function normalizeToolchainSpec(spec: BuildToolchainSpec): BuildToolchainSpec {
+function normalizeNodeVersioning(spec: BuildToolchainSpec): BuildToolchainSpec {
   if (
     (spec.kind === "node-pnpm" || spec.kind === "node-npm") &&
     spec.bumpVersionCmd &&
@@ -253,6 +256,27 @@ function normalizeToolchainSpec(spec: BuildToolchainSpec): BuildToolchainSpec {
     };
   }
   return spec;
+}
+
+/**
+ * Rust: a project without a committed `Cargo.lock` cannot honour
+ * `cargo fetch --locked` (it errors out immediately), and cargo packages are
+ * not versioned/published by SlopControl — bump/publish stay unconfigured.
+ * Applied in both resolve branches (config and default); never touches other
+ * kinds.
+ */
+function normalizeRustCargoSpec(
+  spec: BuildToolchainSpec,
+  projectRoot: string,
+): BuildToolchainSpec {
+  if (spec.kind !== "rust-cargo") return spec;
+  const { bumpVersionCmd: _bump, publishCmd: _publish, ...rest } = spec;
+  return {
+    ...rest,
+    frozenInstallCmd: existsSync(join(projectRoot, "Cargo.lock"))
+      ? ["cargo", "fetch", "--locked"]
+      : ["cargo", "fetch"],
+  };
 }
 
 /**
@@ -299,14 +323,26 @@ export function resolveProjectToolchain(opts: {
   if (opts.configured) {
     return {
       spec: withDetectedEnvSync(
-        normalizeToolchainSpec(BuildToolchainSpecSchema.parse(opts.configured)),
+        normalizeRustCargoSpec(
+          normalizeNodeVersioning(
+            BuildToolchainSpecSchema.parse(opts.configured),
+          ),
+          opts.projectRoot,
+        ),
       ),
       source: "config",
     };
   }
   const hint = detectBuildToolchain(opts.projectRoot);
   const def = defaultToolchainSpec(hint.kind);
-  if (def) return { spec: withDetectedEnvSync(def), source: "default" };
+  if (def) {
+    return {
+      spec: withDetectedEnvSync(
+        normalizeRustCargoSpec(def, opts.projectRoot),
+      ),
+      source: "default",
+    };
+  }
   return { spec: null, source: "none" };
 }
 

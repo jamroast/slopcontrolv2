@@ -54,17 +54,75 @@ describe("build-toolchain defaults + detect", () => {
     assert.deepEqual(spec?.bumpVersionCmd, current?.bumpVersionCmd);
   });
 
-  it("normalization leaves non-node kinds untouched", () => {
+  it("normalization strips rust bump/publish and defaults frozen install to cargo fetch", () => {
     const cargo = BuildToolchainSpecSchema.parse({
       kind: "rust-cargo",
       bumpVersionCmd: ["cargo", "version", "{bump}"],
+      publishCmd: ["cargo", "publish"],
       lockfiles: ["Cargo.lock"],
     });
     const { spec } = resolveProjectToolchain({
       projectRoot: "/nonexistent",
       configured: cargo,
     });
-    assert.deepEqual(spec?.bumpVersionCmd, ["cargo", "version", "{bump}"]);
+    assert.equal(spec?.bumpVersionCmd, undefined);
+    assert.equal(spec?.publishCmd, undefined);
+    assert.deepEqual(spec?.frozenInstallCmd, ["cargo", "fetch"]);
+  });
+
+  it("rust frozen install is Cargo.lock-aware in both resolve branches", () => {
+    const root = tmp("rust-lock");
+    try {
+      writeFileSync(join(root, "Cargo.toml"), "[package]\n", "utf-8");
+
+      const noLock = resolveProjectToolchain({ projectRoot: root });
+      assert.equal(noLock.source, "default");
+      assert.equal(noLock.spec?.kind, "rust-cargo");
+      assert.deepEqual(noLock.spec?.frozenInstallCmd, ["cargo", "fetch"]);
+      assert.equal(noLock.spec?.bumpVersionCmd, undefined);
+      assert.equal(noLock.spec?.publishCmd, undefined);
+
+      writeFileSync(join(root, "Cargo.lock"), "version = 4\n", "utf-8");
+      const withLock = resolveProjectToolchain({ projectRoot: root });
+      assert.equal(withLock.source, "default");
+      assert.deepEqual(withLock.spec?.frozenInstallCmd, [
+        "cargo",
+        "fetch",
+        "--locked",
+      ]);
+      assert.equal(withLock.spec?.bumpVersionCmd, undefined);
+      assert.equal(withLock.spec?.publishCmd, undefined);
+
+      const configured = resolveProjectToolchain({
+        projectRoot: root,
+        configured: BuildToolchainSpecSchema.parse({ kind: "rust-cargo" }),
+      });
+      assert.equal(configured.source, "config");
+      assert.deepEqual(configured.spec?.frozenInstallCmd, [
+        "cargo",
+        "fetch",
+        "--locked",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("node frozen-install semantics are unchanged by rust normalization", () => {
+    const npm = resolveProjectToolchain({
+      projectRoot: "/nonexistent",
+      configured: defaultToolchainSpec("node-npm"),
+    });
+    assert.deepEqual(npm.spec?.frozenInstallCmd, ["npm", "ci"]);
+    const pnpm = resolveProjectToolchain({
+      projectRoot: "/nonexistent",
+      configured: defaultToolchainSpec("node-pnpm"),
+    });
+    assert.deepEqual(pnpm.spec?.frozenInstallCmd, [
+      "pnpm",
+      "install",
+      "--frozen-lockfile",
+    ]);
   });
 
   it("default specs exist for node-pnpm and node-npm", () => {
@@ -128,9 +186,24 @@ describe("build-toolchain defaults + detect", () => {
     const root = tmp("rust");
     try {
       writeFileSync(join(root, "Cargo.toml"), "[package]\n", "utf-8");
+      writeFileSync(join(root, "Cargo.lock"), "version = 4\n", "utf-8");
       const hint = detectBuildToolchain(root);
       assert.equal(hint.kind, "rust-cargo");
       assert.equal(hint.hasDefaultSpec, true);
+      assert.ok(hint.matched.includes("Cargo.lock"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detectBuildToolchain ignores a stray Cargo.lock without Cargo.toml", () => {
+    const root = tmp("stray-cargo-lock");
+    try {
+      writeFileSync(join(root, "Cargo.lock"), "version = 4\n", "utf-8");
+      const hint = detectBuildToolchain(root);
+      assert.equal(hint.kind, "unknown");
+      assert.notEqual(hint.kind, "rust-cargo");
+      assert.ok(!hint.matched.includes("Cargo.lock"));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

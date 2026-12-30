@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
@@ -9,6 +9,7 @@ import {
 } from "@slopcontrol/artifacts";
 import type { LlmEndpoint } from "@slopcontrol/types";
 import {
+  configureProjectBuildProcess,
   onboardProjectBuildProcess,
   suggestComponentLibrary,
 } from "./build-process.js";
@@ -75,6 +76,41 @@ function seedNodeProject(root: string): void {
   writeFileSync(join(root, "pnpm-lock.yaml"), "lockfileVersion: 9\n", "utf-8");
   writeFileSync(join(root, ".gitignore"), "node_modules\n.env\n", "utf-8");
 }
+
+function seedCargoProject(root: string, opts: { lock?: boolean } = {}): void {
+  writeFileSync(
+    join(root, "Cargo.toml"),
+    '[package]\nname = "demo"\nversion = "0.1.0"\n',
+    "utf-8",
+  );
+  if (opts.lock) {
+    writeFileSync(join(root, "Cargo.lock"), "version = 4\n", "utf-8");
+  }
+  writeFileSync(join(root, ".gitignore"), "/target\n", "utf-8");
+}
+
+const NODE_MISRESOLUTION = {
+  toolchain: {
+    kind: "node-npm",
+    buildCmd: ["npm", "run", "build"],
+    installCmd: ["npm", "install"],
+    frozenInstallCmd: ["npm", "ci"],
+    bumpVersionCmd: ["npm", "version", "{bump}", "--no-git-tag-version"],
+    publishCmd: ["npm", "publish", "--registry", "{registryUrl}"],
+    lockfiles: ["package-lock.json"],
+  },
+  gaps: [],
+  changes: [
+    {
+      op: "write_file",
+      path: "package.json",
+      content: JSON.stringify({ name: "demo", version: "0.1.0" }),
+      rationale: "add a Node manifest",
+    },
+  ],
+  notes: "mis-resolved as node",
+  confidence: "high",
+};
 
 function mockLlm(reply: unknown): () => void {
   const fetchMock = mock.method(
@@ -277,6 +313,66 @@ describe("onboardProjectBuildProcess", () => {
       const evidence = readBuildProcessEvidence(root);
       assert.equal(evidence?.onboarding, "failed");
       assert.match(evidence?.notes ?? "", /onboarding failed/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("configureProjectBuildProcess guardrail", () => {
+  let restore: (() => void) | null = null;
+  afterEach(() => {
+    restore?.();
+    restore = null;
+  });
+
+  it("overrides an LLM node-* resolution for a Cargo-only project", async () => {
+    const root = tmp("cargo-guard");
+    try {
+      seedCargoProject(root);
+      restore = mockLlm(NODE_MISRESOLUTION);
+
+      const report = await configureProjectBuildProcess({
+        projectRoot: root,
+        endpoint: ENDPOINT,
+        runCommands: false,
+      });
+
+      assert.equal(report.result.toolchain.kind, "rust-cargo");
+      assert.equal(
+        report.result.changes.some(
+          (c) => "path" in c && c.path === "package.json",
+        ),
+        false,
+      );
+      assert.equal(existsSync(join(root, "package.json")), false);
+
+      const config = readProjectConfig(root);
+      assert.equal(config.toolchain?.kind, "rust-cargo");
+      assert.equal(config.toolchain?.bumpVersionCmd, undefined);
+      assert.equal(config.toolchain?.publishCmd, undefined);
+      assert.deepEqual(config.toolchain?.frozenInstallCmd, [
+        "cargo",
+        "fetch",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the LLM node-* result when no detected kind has a default", async () => {
+    const root = tmp("empty-guard");
+    try {
+      restore = mockLlm({ ...NODE_MISRESOLUTION, changes: [] });
+
+      const report = await configureProjectBuildProcess({
+        projectRoot: root,
+        endpoint: ENDPOINT,
+        runCommands: false,
+      });
+
+      assert.equal(report.result.toolchain.kind, "node-npm");
+      assert.equal(readProjectConfig(root).toolchain?.kind, "node-npm");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
