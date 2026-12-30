@@ -1865,6 +1865,56 @@ None.
     }
   });
 
+  it("ensurePhaseWorktree refuses a worktree missing a git-tracked Cargo.lock", () => {
+    const root = mkdtempSync(join(tmpdir(), "slop-wt-cargo-lock-"));
+    const dataDir = mkdtempSync(join(tmpdir(), "slop-data-cargo-lock-"));
+    try {
+      git(root, ["init"]);
+      git(root, ["checkout", "-b", "main"]);
+      writeFileSync(join(root, "README.md"), "# rust demo\n");
+      writeFileSync(join(root, "Cargo.toml"), '[package]\nname = "demo"\n');
+      writeFileSync(join(root, "Cargo.lock"), "version = 4\n");
+      git(root, ["add", "-A"]);
+      git(root, ["commit", "-m", "init"]);
+      assert.deepEqual(detectBuildToolchain(root).matched, [
+        "Cargo.toml",
+        "Cargo.lock",
+      ]);
+
+      // A committed Cargo.lock materializes in the worktree → allowed.
+      const ok = ensurePhaseWorktree({
+        projectRoot: root,
+        projectId: "proj-cargo-lock",
+        phaseId: "07-cargo-lock-ok",
+        dataDir,
+      });
+      assert.ok(existsSync(join(ok.path, "Cargo.lock")));
+
+      // The same tracked lockfile missing from a fresh checkout is refused —
+      // exactly like a Node lockfile.
+      installPostCheckoutRemovalHook(root, "Cargo.lock");
+      assert.throws(
+        () =>
+          ensurePhaseWorktree({
+            projectRoot: root,
+            projectId: "proj-cargo-lock",
+            phaseId: "07-cargo-lock-missing",
+            dataDir,
+          }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          assert.match(message, /manifest Cargo\.lock/);
+          assert.match(message, /missing from the fresh worktree/);
+          assert.match(message, /Nothing was deleted or reset/);
+          return true;
+        },
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("removePhaseWorktree preserves the phase branch unless branch deletion is opted in", () => {
     const root = mkdtempSync(join(tmpdir(), "slop-wt-keepbranch-"));
     const dataDir = mkdtempSync(join(tmpdir(), "slop-data-keepbranch-"));

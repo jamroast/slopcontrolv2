@@ -9,6 +9,8 @@
 import {
   applyBuildProcessChanges,
   collectBuildProcessEvidence,
+  defaultToolchainSpec,
+  detectBuildToolchain,
   repairManagedDockerfiles,
   readBuildProcessEvidence,
   readProjectConfig,
@@ -37,6 +39,44 @@ import {
 } from "@slopcontrol/types";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+
+/** Files whose presence proves the project really is a Node project. */
+const NODE_EVIDENCE_FILES = new Set([
+  "package.json",
+  "pnpm-lock.yaml",
+  "package-lock.json",
+  "yarn.lock",
+  "bun.lockb",
+]);
+
+/** Node build plumbing a node-oriented configurator change would touch. */
+const NODE_ARTIFACT_BASENAMES = new Set([
+  ".npmrc",
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lockb",
+  ".nvmrc",
+  ".tool-versions",
+]);
+
+/**
+ * True when a proposed change targets Node build plumbing (`.npmrc`,
+ * package manifests/lockfiles, Node version pins, or anything under
+ * `node_modules/`). Used to drop LLM proposals that only make sense for the
+ * wrong (Node) ecosystem.
+ */
+function isNodeOrientedChange(change: BuildProcessConfigChange): boolean {
+  if (!("path" in change)) return false;
+  const segments = change.path.split(/[\\/]+/).filter(Boolean);
+  const basename = segments[segments.length - 1];
+  if (!basename) return false;
+  return (
+    NODE_ARTIFACT_BASENAMES.has(basename) ||
+    segments.some((s) => s === "node_modules")
+  );
+}
 
 export type BuildProcessState = {
   toolchain: BuildToolchainSpec | null;
@@ -114,6 +154,31 @@ export async function configureProjectBuildProcess(opts: {
 }): Promise<BuildProcessConfigureReport> {
   const audit = await auditProjectBuildProcess(opts);
   const { result } = audit;
+
+  // Deterministic guardrail: when the project has a detected kind with a
+  // built-in default and zero Node evidence, an LLM answer of "node-*" is
+  // wrong by construction. Trust the evidence: override the toolchain and
+  // drop node-oriented proposals. No-ops when the LLM already resolved a
+  // non-node kind, when Node evidence exists, or when the detected kind has
+  // no built-in default.
+  const detected = detectBuildToolchain(opts.projectRoot);
+  const hasNodeEvidence = detected.matched.some((f) =>
+    NODE_EVIDENCE_FILES.has(f),
+  );
+  if (
+    detected.hasDefaultSpec &&
+    !hasNodeEvidence &&
+    result.toolchain.kind.startsWith("node-")
+  ) {
+    const detectedDefault = defaultToolchainSpec(detected.kind);
+    if (detectedDefault) {
+      result.toolchain = detectedDefault;
+      result.changes = result.changes.filter(
+        (c) => !isNodeOrientedChange(c),
+      );
+    }
+  }
+
   const now = new Date().toISOString();
 
   // Project policy discovery: (re)extract the project's own declared
@@ -230,7 +295,11 @@ export async function configureProjectBuildProcess(opts: {
   }
 
   const config = readProjectConfig(opts.projectRoot);
-  config.toolchain = result.toolchain;
+  const resolved = resolveProjectToolchain({
+    projectRoot: opts.projectRoot,
+    configured: result.toolchain,
+  });
+  config.toolchain = resolved.spec ?? result.toolchain;
   writeProjectConfig(opts.projectRoot, config);
 
   writeBuildProcessEvidence(opts.projectRoot, {
